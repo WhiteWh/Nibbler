@@ -44,13 +44,18 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
         r.ptr = span->ptr;
         st.device_bytes += r.bytes;
     }
+    // Padded expert down matrices (plan.cpp, load::fp4_cols): the padding the reads do not write must be zero.
+    if (p.config.moe_intermediate % 256) {
+        FP4_CUDA(cudaMemsetAsync(p.regions[p.expert_codes].ptr, 0, p.regions[p.expert_codes].bytes, stream));
+        FP4_CUDA(cudaMemsetAsync(p.regions[p.expert_scales].ptr, 0, p.regions[p.expert_scales].bytes, stream));
+    }
     mark("device regions");
 
     // 2. Mapped regions. cudaHostAlloc holds the CUDA context while it pins (0.6-2 s for the 19 GiB n-gram
     // table), so a helper thread would not overlap it with the read loop's kernel launches: done here, first.
 #ifdef _WIN32
     for (Region& r : p.regions) {
-        if (r.where != Where::mapped) continue;
+        if (r.where != Where::mapped || r.bytes == 0) continue;
         auto span = arena.mapped(r.bytes, r.tag);
         if (!span) return std::unexpected(span.error());
         r.ptr = span->dev;
@@ -73,7 +78,7 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     }
     auto pin_all = [&p, &arena, &st]() -> Result<void> {
         for (Region& r : p.regions) {
-            if (r.where != Where::mapped) continue;
+            if (r.where != Where::mapped || r.bytes == 0) continue;
             auto span = arena.mapped(r.bytes, r.tag);
             if (!span) return std::unexpected(span.error());
             r.ptr = span->dev;
@@ -267,7 +272,8 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
                 ref.host = w->scale2_host_.data() + pl.offset / 4;
             } else if (pl.region == p.expert_input_scale) {
                 ref.host = w->input_scale_host_.data() + pl.offset / 4;
-            } else if (ref.info->bytes <= 4096 && (ref.info->dtype == model::DType::i64 || ref.info->dtype == model::DType::f32)) {
+            } else if (ref.info->bytes <= 4096 && (ref.info->dtype == model::DType::i64 || ref.info->dtype == model::DType::f32 ||
+                                                   (ref.info->dtype == model::DType::bf16 && ref.info->ndim == 1 && ref.info->bytes == 2))) {
                 // small values the host needs (PLE hash constants, the n-gram scale)
                 std::vector<uint8_t>& v = w->constants_.emplace_back(ref.info->bytes);
                 FP4_CUDA(cudaMemcpy(v.data(), ref.ptr, v.size(), cudaMemcpyDeviceToHost));
@@ -304,8 +310,9 @@ ExpertLayer Weights::experts(int layer) const {
     x.hidden = c.hidden;
     x.intermediate = c.moe_intermediate;
     x.rows_gate_up = 2 * c.moe_intermediate;
-    x.code_stride = 3ull * c.moe_intermediate * c.hidden / 2;
-    x.scale_stride = 3ull * c.moe_intermediate * c.hidden / 16;
+    const uint64_t id = (c.moe_intermediate + 255) / 256 * 256;   // down's K as placed (plan.cpp, load::fp4_cols)
+    x.code_stride = (2ull * c.moe_intermediate + id) * c.hidden / 2;
+    x.scale_stride = (2ull * c.moe_intermediate + id) * c.hidden / 16;
     x.down_codes = 1ull * c.moe_intermediate * c.hidden;
     x.down_scales = 1ull * c.moe_intermediate * c.hidden / 8;
     if (layer < 0 || layer >= c.layers) return x;

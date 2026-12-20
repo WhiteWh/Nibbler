@@ -14,16 +14,32 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::ple {
 
-inline constexpr int kHidden = 2048;
-inline constexpr int kWidth = 8192;       // 4 streams
+inline constexpr int kHidden = geom::G::hidden;
+inline constexpr int kWidth = 4 * kHidden;   // 4 streams
 inline constexpr int kHeads = 16;         // 8 pair heads, 8 triple heads
-inline constexpr int kRowBytes = 128;     // one table row: 128 E4M3 values
+inline constexpr int kRowBytes = kHidden / kHeads;   // one table row: 128 E4M3 values (Qwen4; Flash-Next 160)
+static_assert(kRowBytes % 16 == 0 && kHidden % 8 == 0, "ple: 16-byte pieces of a table row, 8 channels per thread");
+// 1 / sqrt(hidden) of the gate's dot product (spec 06 step 9), as the literal the kernel always had for Qwen4
+inline constexpr float kZDiv = kHidden == 2048 ? 45.254833995939045f : kHidden == 2560 ? 50.596442562694072f : 0.f;
+static_assert(kZDiv > 0.f, "ple: sqrt(hidden) for this geometry");
+inline constexpr int kShards = 128;
+// The table as the kernels read it. Qwen4: one buffer, the shards joined in numeric order (load::Region). Other
+// geometries (kSharded): the shards where the checkpoint file has them, mapped read-only (load::LoadOptions::ngram_mmap),
+// row g of shard g / kShardRows at table + Gather::shard_off[g / kShardRows].
+inline constexpr uint64_t kShardRows = geom::G::ngram_shard_rows;
+#if defined(NIBBLER_MODEL_FLASH_NEXT)
+inline constexpr bool kSharded = true;
+#else
+inline constexpr bool kSharded = false;
+#endif
 inline constexpr int kMaxRows = 16;       // rows per gather() / mix() call (the M1 interface)
 inline constexpr int kMaxWindow = 32;     // rows per window call of mix_rows (one kernel, grid barrier)
 inline constexpr int32_t kEos = 248044;   // the id that cuts the context and stands for "before the start"
-inline constexpr uint64_t kTableRows = 160003584ull;   // the 128 shards joined in numeric order
+inline constexpr uint64_t kTableRows = kShards * kShardRows;   // the 128 shards (160,003,584 rows for Qwen4)
 
 // From the checkpoint: layer_multipliers, ngram_heads_vocab_sizes, ngram_heads_offsets, weight_scale.
 struct Consts {
@@ -48,6 +64,9 @@ struct Gather {
     const int32_t* nrows;    // live rows, read after the PDL wait (clamped to the call's cap)
     uint16_t* e;             // out: [rows][2048] BF16 bits of scale * E4M3 (exact in f32, rounded once)
     int32_t* g;              // optional out (tests): [rows][16] table rows
+#if defined(NIBBLER_MODEL_FLASH_NEXT)
+    uint64_t shard_off[kShards];   // kSharded: byte offset of shard k from `table`
+#endif
 };
 cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl = true);   // up to kMaxRows rows
 // Up to ncap rows (any ncap >= 1: windows and prompt chunks), one CTA per row.

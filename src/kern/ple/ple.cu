@@ -9,9 +9,10 @@ namespace {
 
 using namespace fp4::kdev;
 
-constexpr int kGatherThreads = kHeads * 8;    // 16 bytes per thread
+constexpr int kParts = kRowBytes / 16;       // 16-byte pieces of a table row (8 for Qwen4)
+constexpr int kGatherThreads = kHeads * kParts;    // 16 bytes per thread
 constexpr int kGridRows = 4;                  // rows in flight per thread of the persistent gather
-constexpr int kMixThreads = 256;              // 8 values of one stream per thread
+constexpr int kMixThreads = kHidden / 8;     // 8 values of one stream per thread
 constexpr int kMixCtas = kMaxWindow * 4;      // CTA (row j, stream s) = (b / 4, b % 4), at most (grid barrier)
 
 // What one launch of the mix kernel does: a window (N into the ring, grid barrier, conv) or one of the two halves of
@@ -37,11 +38,20 @@ __device__ __forceinline__ uint64_t table_row(const Consts& c, const uint64_t P,
                                               const int h) {
     const uint64_t x0 = (uint32_t)r.id, c1 = (uint32_t)r.prev1, c2 = r.prev1 == kEos ? (uint64_t)kEos : (uint32_t)r.prev2;
     uint64_t mixed = (x0 * c.m[0]) ^ (c1 * c.m[1]);
-    if (h >= 8) mixed ^= c2 * c.m[2];
+    if (h >= kHeads / 2) mixed ^= c2 * c.m[2];
     return mixed % P + O;
 }
 
 // This thread's 16 bytes of table row g (head h, piece part) as 16 BF16 values into row j of e.
+// Table row g (ple.h kSharded).
+__device__ __forceinline__ const uint8_t* row_addr(const Gather& a, uint64_t g) {
+#if defined(NIBBLER_MODEL_FLASH_NEXT)
+    return a.table + a.shard_off[g / kShardRows] + (g % kShardRows) * kRowBytes;
+#else
+    return a.table + g * kRowBytes;
+#endif
+}
+
 __device__ __forceinline__ void store_part(uint16_t* e, int32_t* gout, const float* lut, const int j, const int h,
                                            const int part, const uint64_t g, const uint4 v) {
     const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
@@ -50,7 +60,7 @@ __device__ __forceinline__ void store_part(uint16_t* e, int32_t* gout, const flo
     for (int i = 0; i < 4; ++i)
         o[2 * i] = pack_bf16(lut[wv[i] & 0xFF], lut[(wv[i] >> 8) & 0xFF]),
         o[2 * i + 1] = pack_bf16(lut[(wv[i] >> 16) & 0xFF], lut[wv[i] >> 24]);
-    uint4* dst = reinterpret_cast<uint4*>(e + (size_t)j * kHidden + 128 * h + 16 * part);
+    uint4* dst = reinterpret_cast<uint4*>(e + (size_t)j * kHidden + kRowBytes * h + 16 * part);
     dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
     dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
     if (gout && part == 0) gout[j * kHeads + h] = (int32_t)g;
@@ -65,9 +75,9 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, 
     pdl_wait();
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
     if (j >= W) return;
-    const int h = tid >> 3, part = tid & 7;
+    const int h = tid / kParts, part = tid % kParts;
     const uint64_t g = table_row(a.c, a.c.P[h], a.c.O[h], a.rows[j], h);
-    store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(a.table + g * kRowBytes + 16 * part));
+    store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(row_addr(a, g) + 16 * part));
 }
 
 // Persistent form (gather_grid): a few CTAs walk the rows in groups of kGridRows, every thread with kGridRows table
@@ -81,7 +91,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
     __syncthreads();
     pdl_wait();
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
-    const int h = tid >> 3, part = tid & 7;
+    const int h = tid / kParts, part = tid % kParts;
     const uint64_t P = a.c.P[h], O = a.c.O[h];
     for (int j0 = blockIdx.x * kGridRows; j0 < W; j0 += gridDim.x * kGridRows) {
         uint64_t g[kGridRows];
@@ -91,7 +101,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
             g[k] = 0, v[k] = make_uint4(0u, 0u, 0u, 0u);
             if (j0 + k < W) {
                 g[k] = table_row(a.c, P, O, a.rows[j0 + k], h);
-                v[k] = *reinterpret_cast<const uint4*>(a.table + g[k] * kRowBytes + 16 * part);
+                v[k] = *reinterpret_cast<const uint4*>(row_addr(a, g[k]) + 16 * part);
             }
         }
 #pragma unroll
@@ -159,7 +169,7 @@ __device__ __forceinline__ void cta_sum(float (&v)[NV], float* red) {
 // stays the code it was.
 template <bool R16>
 __global__ void __launch_bounds__(kMixThreads, 2) mix_kernel(const Mix a, const int base, const int ncap, const MixMode mode) {
-    __shared__ float red1[8 * 3], red2[8];
+    __shared__ float red1[kMixThreads / 32 * 3], red2[kMixThreads / 32];
     const int tid = threadIdx.x, b = blockIdx.x, j = base + (b >> 2), s = b & 3;
     const int d0 = 8 * tid, c0 = s * kHidden + d0;   // this thread's 8 channels
     pdl_trigger();
@@ -212,7 +222,7 @@ __global__ void __launch_bounds__(kMixThreads, 2) mix_kernel(const Mix a, const 
         cta_sum(v3, red1);
         const float rk = __frsqrt_rn(__fadd_rn(__fmul_rn(v3[0], 1.0f / kHidden), 1e-6f));
         const float rq = __frsqrt_rn(__fadd_rn(__fmul_rn(v3[1], 1.0f / kHidden), 1e-6f));
-        const float z = __fdiv_rn(__fmul_rn(__fmul_rn(v3[2], rk), rq), 45.254833995939045f);
+        const float z = __fdiv_rn(__fmul_rn(__fmul_rn(v3[2], rk), rq), kZDiv);
         // Step 10: sign(z) sqrt(max(|z|, 1e-6)), 0 for z = 0; step 11: sg = sigmoid(u), G = sg V.
         const float u = z == 0.f ? 0.f : copysignf(__fsqrt_rn(fmaxf(fabsf(z), 1e-6f)), z);
         const float sg = sigmoid(u);

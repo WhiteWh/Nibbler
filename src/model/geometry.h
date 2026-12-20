@@ -26,6 +26,7 @@ struct Qwen4 {
     static constexpr int lin_value_heads = 32;   // linear_num_value_heads
     static constexpr int lin_dim = 128;          // linear_key_head_dim = linear_value_head_dim
     static constexpr int max_positions = 1048576;
+    static constexpr int ngram_shard_rows = 1250028;   // rows of each of the 128 n-gram table shards (E4M3, hidden / 16 wide)
 };
 
 struct FlashNext {
@@ -47,6 +48,7 @@ struct FlashNext {
     static constexpr int lin_value_heads = 48;
     static constexpr int lin_dim = 128;
     static constexpr int max_positions = 262144;
+    static constexpr int ngram_shard_rows = 2500012;
 };
 
 #if defined(NIBBLER_MODEL_FLASH_NEXT)

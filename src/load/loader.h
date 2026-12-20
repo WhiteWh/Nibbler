@@ -36,6 +36,9 @@ struct LoadOptions {
     // Windows' RAM (a 64 GB machine: about half of it). Only kernels read them, through Region::ptr, so the place
     // changes no reader; there is still one copy.
     bool tables_device = false;
+    // The n-gram table is not read: the engine maps its file read-only and the kernels read the rows through the page
+    // cache (the GPU reads pageable memory; a table larger than the free memory stays on disk). Flash-Next's 51 GB.
+    bool ngram_mmap = false;
 };
 
 enum class Where : uint8_t { device, mapped, skip };
@@ -57,8 +60,11 @@ struct Placed {
     uint64_t offset = 0;      // of the tensor's byte 0 (any layout) in its region
     Where where = Where::skip;
     Layout layout = Layout::as_stored;
-    uint32_t cols = 0;        // K for the FP4 layouts
+    uint32_t cols = 0;        // K for the FP4 layouts; bits 16..31: the K of the layout when it is padded (fp4_cols)
 };
+// FP4 layouts of a matrix with K stored columns placed as one of Kd >= K columns (the routed down product of a
+// geometry whose expert width is not a multiple of 256, src/kern/moe kMoeKdn): the extra columns stay zero.
+inline uint32_t fp4_cols(uint32_t K, uint32_t Kd) { return Kd == K ? K : K | (Kd << 16); }
 
 struct Chunk {
     uint32_t file = 0;        // index into LoadPlan::files()

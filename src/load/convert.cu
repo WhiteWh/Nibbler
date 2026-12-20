@@ -51,14 +51,15 @@ __global__ void __launch_bounds__(kThreads) convert_kernel(const GpuPiece* __res
             copy_piece(dst + pc.tofs, src, pc.bytes, tid, nthreads);
             continue;
         }
-        const uint32_t K = pc.cols, words = pc.bytes / 4;
+        // stored columns K; the layout's columns KD (load::fp4_cols: padded, the padding left as it is: zero)
+        const uint32_t K = pc.cols & 0xFFFFu, KD = (pc.cols >> 16) ? (pc.cols >> 16) : K, words = pc.bytes / 4;
         if (pc.layout == kFp4Codes) {
             const uint32_t row_bytes = K / 2;
             for (uint32_t w = tid; w < words; w += nthreads) {
                 const uint32_t v = reinterpret_cast<const uint32_t*>(src)[w];
                 const uint64_t b = pc.tofs + 4ull * w;
                 const uint32_t row = static_cast<uint32_t>(b / row_bytes), cb = static_cast<uint32_t>(b % row_bytes);
-                *reinterpret_cast<uint32_t*>(dst + frag_code_word(row, cb, K)) = v;
+                *reinterpret_cast<uint32_t*>(dst + frag_code_word(row, cb, KD)) = v;
             }
         } else {   // kFp4Scales: one word = the 4 block scales of one row and one step
             const uint32_t row_bytes = K / 16;
@@ -67,9 +68,9 @@ __global__ void __launch_bounds__(kThreads) convert_kernel(const GpuPiece* __res
                 const uint64_t b = pc.tofs + 4ull * w;
                 const uint32_t row = static_cast<uint32_t>(b / row_bytes), blk = static_cast<uint32_t>(b % row_bytes);
                 // blocks 0 and 2 of the step go to entry lo = 0, blocks 1 and 3 to lo = 1 (fragment.h)
-                *reinterpret_cast<uint16_t*>(dst + frag_scale_byte(row, blk, K)) =
+                *reinterpret_cast<uint16_t*>(dst + frag_scale_byte(row, blk, KD)) =
                     static_cast<uint16_t>((v & 0xFF) | ((v >> 8) & 0xFF00));
-                *reinterpret_cast<uint16_t*>(dst + frag_scale_byte(row, blk + 1, K)) =
+                *reinterpret_cast<uint16_t*>(dst + frag_scale_byte(row, blk + 1, KD)) =
                     static_cast<uint16_t>(((v >> 8) & 0xFF) | ((v >> 16) & 0xFF00));
             }
         }
