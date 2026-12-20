@@ -139,70 +139,70 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 
 All numbers are tokens per second, as each server's own timings report them, on this machine with nothing else
 running, all three with the same coding speed test ([How it is measured](#how-it-is-measured)) and the same 4-bit
-model. Nibbler was measured on 2026-12-10 with the server defaults and on 2026-12-17 as server 0.4.2 with its speed
-options (its prefill on 2026-12-19 as 0.4.3, with one more of them, `--prompt-hc2`); Basalt 0.8.0 and llama.cpp
-b13358 on
-2026-12-17. Every number, with charts for every test: **[Benchmarks](BENCHMARKS.md)**.
+model. Nibbler on the RTX Spark was measured on 2026-12-10 with the server defaults and on 2026-12-17 as server 0.4.2
+with its speed options (its prefill on 2026-12-19 as 0.4.3, with one more of them, `--prompt-hc2`); Basalt 0.8.0 and
+llama.cpp b13358 on 2026-12-17; Nibbler on the DGX Spark on 2026-12-20 (below). Every number, with charts for every
+test: **[Benchmarks](BENCHMARKS.md)**.
 
 ```
 Writing new code, one request             (█ = 10 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          FP4  ██████ 57-58
   Basalt             FP4  ███████████████▒▒ 149-166
   Nibbler RTX Spark  FP4  ██████████████████████▒▒▒▒ 224-257
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  ████████████████████▒▒▒ 198-228
 
 Rewriting a whole file                    (█ = 20 tok/s, ▒ = spread over C++ / C# / JS)
   llama.cpp          FP4  ████ 74-81
   Basalt             FP4  ███████████████▒▒▒ 291-358
   Nibbler RTX Spark  FP4  ████████████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 563-1,249 (wide copy rounds on)
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  ██████████████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ 440-754
 
 Writing prose: story, essay, letter, translation  (█ = 5 tok/s, mean of 6 tests)
   llama.cpp          FP4  ██████████ 48
   Basalt             FP4  █████████████████████ 103
   Nibbler RTX Spark  FP4  ███████████████████████████████████ 174
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  ██████████████████████████████ 152
 
 8 requests at once, all together          (█ = 20 tok/s)
   llama.cpp          FP4  ███████ 134                          ~35 tok/s each (4 slots: the other 4 wait)
   Basalt             FP4  ████████████████████████ 481         ~61 tok/s each
   Nibbler RTX Spark  FP4  █████████████████████████████ 572    ~76 tok/s each
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  ██████████████████████████ 525       ~73 tok/s each
 
 Prefill: reading a 32K-token prompt       (█ = 200 tok/s)
   llama.cpp          FP4  █████████████ 2,547
   Basalt             FP4  ████████████████████████████████████ 7,198
   Nibbler RTX Spark  FP4  █████████████████████████████████████████ 8,298
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  ████████████████████████████████ 6,473
 
 Prefill: reading a 256K-token prompt      (█ = 200 tok/s)
   llama.cpp          FP4  ██████████ 2,000
   Basalt             FP4  █████████████████████████████████ 6,665
   Nibbler RTX Spark  FP4  ██████████████████████████████████ 6,852
-  Nibbler DGX Spark  FP4  0 (not measured yet)
+  Nibbler DGX Spark  FP4  ██████████████████████████████ 6,066
 
 Prefill: reading a 1M-token prompt        (█ = 200 tok/s)
   llama.cpp          FP4  out of GPU memory
   Basalt             FP4  ████████████████████ 4,051
   Nibbler RTX Spark  FP4  ████████████████████████████ 5,582
-  Nibbler DGX Spark  FP4  0 (not measured with these tests yet)
+  Nibbler DGX Spark  FP4  █████████████████████████ 4,946
 ```
 
 The full run:
 
 | Test (C++ / C# / JS) | Nibbler RTX Spark, speed options | Nibbler RTX Spark, defaults | Nibbler DGX Spark | Basalt 0.8.0 | llama.cpp b13358 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Write new code | 224 / 257 / 254 | 232 / 257 / 254 | 0 / 0 / 0 | 149 / 151 / 166 | 57 / 58 / 58 |
-| Rewrite a whole file | **1,249** / 563 / 603 | 832 / 520 / 559 | 0 / 0 / 0 | 358 / 291 / 304 | 81 / 74 / 77 |
-| Edit a file as an agent does | 575 / 543 / 560 | 544 / 520 / 530 | 0 / 0 / 0 | 314 / 284 / 287 | 81 / 78 / 77 |
-| Write tests | 235 / 287 / 289 | 236 / 299 / 311 | 0 / 0 / 0 | 161 / 206 / 204 | 51 / 66 / 61 |
-| Think, then code | 176 / 174 / 182 | 185 / 184 / 191 | 0 / 0 / 0 | 119 / 99 / 110 | 51 / 50 / 46 |
-| **Writing, mean of the 15 tests' speeds** | **411** | 377 | 0 | 214 | 64 |
-| Writing, all tokens over their writing time | 255 | 272 | 0 | 152 | 57 |
-| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 0 | 103 | 48 |
-| Prefill, a 4K / 32K / 128K-token prompt | 7,889 / 8,298 / 7,614 | 6,070 / 6,232 / 5,826 | 0 / 0 / 0 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
-| Prefill, a 256K / 512K / 1M-token prompt | 6,852 / 6,359 / 5,582 | not measured | 0 / 0 / 0 | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
-| 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 0 / 0 / 0 / 0 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
+| Write new code | 224 / 257 / 254 | 232 / 257 / 254 | 198 / 228 / 215 | 149 / 151 / 166 | 57 / 58 / 58 |
+| Rewrite a whole file | **1,249** / 563 / 603 | 832 / 520 / 559 | 754 / 440 / 494 | 358 / 291 / 304 | 81 / 74 / 77 |
+| Edit a file as an agent does | 575 / 543 / 560 | 544 / 520 / 530 | 499 / 457 / 481 | 314 / 284 / 287 | 81 / 78 / 77 |
+| Write tests | 235 / 287 / 289 | 236 / 299 / 311 | 202 / 260 / 260 | 161 / 206 / 204 | 51 / 66 / 61 |
+| Think, then code | 176 / 174 / 182 | 185 / 184 / 191 | 163 / 155 / 148 | 119 / 99 / 110 | 51 / 50 / 46 |
+| **Writing, mean of the 15 tests' speeds** | **411** | 377 | 330 | 214 | 64 |
+| Writing, all tokens over their writing time | 255 | 272 | 218 | 152 | 57 |
+| Prose, mean of the 6 tests' speeds (story, essay, explanation, letter, rewrite, translation) | 174 | not measured | 152 | 103 | 48 |
+| Prefill, a 4K / 32K / 128K-token prompt | 7,889 / 8,298 / 7,614 | 6,070 / 6,232 / 5,826 | 5,789 / 6,473 / 6,332 | 7,571 / 7,198 / 7,301 | 2,444 / 2,547 / 2,279 |
+| Prefill, a 256K / 512K / 1M-token prompt | 6,852 / 6,359 / 5,582 | not measured | 6,066 / 5,644 / 4,946 | 6,665 / 5,469 / 4,051 | 2,000 / 1,623 / out of memory |
+| 1 / 2 / 4 / 8 requests at once, all together | 262 / 419 / 466 / 572 | 256 / 344 / 451 / 589 | 229 / 389 / 445 / 525 | 155 / 257 / 370 / 481 | 49 / 89 / 138 / 134 |
 
 - **Nibbler RTX Spark, speed options:** the Surface Laptop Ultra under Windows; 2026-12-17, server 0.4.2 (commit 37437a8), the app's benchmark with 128K
   context, 4 slots, wide copy rounds at 128, the 16-bit index copy (Key16) and the 8-bit prompt path with the chunked
@@ -213,8 +213,14 @@ The full run:
   2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
 - **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
-- **Nibbler DGX Spark:** not measured with these tests yet (0). A user's run of the Linux test page (0.4.5, defaults:
-  8 slots, 192K context) gave writing C++ 176 tok/s, reading 4K / 32K 5,760 / 5,846 tok/s and four requests at once
+- **Nibbler DGX Spark:** 2026-12-20, an ASUS Ascent GX10 (a DGX Spark design: GB10, 128 GB LPDDR5X at 8533 MT/s,
+  DGX OS 7.6.0, driver 580.178.04 / CUDA 13.0), server 0.4.8 built from source with `build.sh` (commit 20a64c6), the installer's model files (NVIDIA's
+  checkpoint, the DFlash 2 drafter, the w4 side file), server defaults with 1M context and 8 slots (the KV pool sized
+  automatically: 52.4 GiB, 16-bit cache), the app's tests by [`tools/appbench.py`](tools/appbench.py), one run of
+  each, nothing else on the GPU. Defaults only: none of the speed options of the first column. Its GPU reads its
+  memory at about 245 GB/s (a plain read kernel, 1-4 GiB), 12-13 % below the laptop's 279-283, and writing is
+  12-13 % below the laptop's defaults column too; reading a prompt, bound by compute, is as fast. Earlier, a user's
+  run of the Linux test page (0.4.5, defaults: 8 slots, 192K context) gave writing C++ 176 tok/s, reading 4K / 32K 5,760 / 5,846 tok/s and four requests at once
   375 tok/s, other prompts than the table's; another user's own CUDA 13.0 build of 0.4.5 on the stock driver 580
   gave 194.6, 6,226 / 6,282 and 374 tok/s ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)).
 - **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of RadixArk's
