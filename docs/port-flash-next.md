@@ -1,6 +1,6 @@
 # Порт Nibbler на Qwen3.8-Flash-Next (ветка flash-next)
 
-База: Nibbler 0.4.6 (b27ea5a). Цель: Qwen3.8-Flash-Next (qwen4_exp_text, та же архитектура, что Qwen4-35B-A3B,
+База: Nibbler 0.4.8 (upstream 20a64c6); ветка flash-next поверх geometry (e5ce08d). Цель: Qwen3.8-Flash-Next (qwen4_exp_text, та же архитектура, что Qwen4-35B-A3B,
 крупнее) на одном GB10 с весами nvidia/Qwen3.8-Flash-Next-NVFP4.
 
 ## Размеры
@@ -74,3 +74,11 @@
   - hc: rank 320, hidden 2560; кроме того, срабатывает собственный assert `window.cu:38` (smem > 101376);
   - gdn: связка h / 2.
   Литерал 30 и проверка байтов в `describe_layers` срабатывают только при запуске, при сборке их не видно.
+
+## Проверено 2026-12-20, база 0.4.8
+
+- Ветка geometry (только Qwen4) против upstream/main: секции .text, .rodata, .data совпадают байт в байт,
+  машинный код GPU (cuobjdump -sass, 5,67 млн строк) идентичен; отличаются только build-id и номера строк
+  (-lineinfo). Поведение и скорость Qwen4 измениться не могут.
+- PR в оригинал: только после запуска Flash-Next и проверки Qwen4 (решение владельца, lore
+  nibbler-fork-pr-gate-2026-12-20).
