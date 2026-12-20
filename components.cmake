@@ -15,6 +15,7 @@ set(FP4_ALL_COMPONENTS
     src/media
     tests/media
     src/server
+    src/hub
     tests/server
     src/gpu
     src/model
