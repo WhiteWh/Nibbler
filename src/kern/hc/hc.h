@@ -9,16 +9,20 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::hc {
 
-inline constexpr int kHidden = 2048;   // N: one stream, every block input and output
-inline constexpr int kWidth = 8192;    // 4 streams, flat index c * 2048 + d
-inline constexpr int kRank = 256;
+inline constexpr int kHidden = geom::G::hidden;   // N: one stream, every block input and output
+inline constexpr int kWidth = 4 * kHidden;   // 4 streams, flat index c * 2048 + d
+inline constexpr int kRank = geom::G::hc_rank;
 inline constexpr int kMaxRows = 8;     // rows per read() call (the M1 interface)
 inline constexpr int kMaxWindow = 32;  // rows per read_window() call: the largest decode bucket (design A10)
 inline constexpr int kCtas = 48;       // fixed, one per SM: the reduction order depends on it, never on the rows
 inline constexpr int kThreads = 512;
-inline constexpr int kVocab = 248320;
+inline constexpr int kVocab = geom::G::vocab;
+static_assert(kRank == 256, "hc: the 48-CTA split of the gate network and the window smem are sized for rank 256");
+static_assert(kHidden == 2048, "hc: window.cu smem (BF16) and the chunk up-kernel (101376 B) are sized for 2048");
 
 // Format of a module's down, up and inject matrices (design A6). kBf16: as shipped (stage 1). kE4m3 (stage 2):
 // convert_e4m3() rewrote each matrix in its own buffer as E4M3 codes in the shipped element order (byte e = element

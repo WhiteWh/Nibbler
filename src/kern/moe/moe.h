@@ -10,17 +10,23 @@
 #include <cstdint>
 
 #include "src/kern/prod/k8.h"
+#include "src/model/geometry.h"
 
 namespace fp4::kern {
 
-inline constexpr int kMoeHidden = 2048, kMoeExperts = 256, kMoeTopK = 8, kMoeInner = 512;
+inline constexpr int kMoeHidden = geom::G::hidden, kMoeExperts = geom::G::experts, kMoeTopK = geom::G::top_k,
+                     kMoeInner = geom::G::moe_inner;
+// Qwen4 assumptions the kernels still hold : 8 logits per lane, a 256-thread top-k CTA,
+// masks &63/&127, uint8 expert ids, K a multiple of 256 (src/load/plan.cpp).
+static_assert(kMoeExperts == 256 && kMoeTopK == 8, "moe: router and top-k are written for 256 experts, top-8");
+static_assert(kMoeInner % 256 == 0, "moe: expert K must be a multiple of 256");
 inline constexpr int kMoeMaxRows = 32;
-inline constexpr int kMoeLogitsLd = 264;   // router row: 256 expert logits, then z = wsg . x at index 256
+inline constexpr int kMoeLogitsLd = kMoeExperts + 8;   // router row: 256 expert logits, then z = wsg . x at index 256
 
 // Per-expert sizes of the load-time layouts (README "Layouts"): gate+up fused and row-interleaved, then fragment
 // order; down in fragment order. Experts are contiguous: expert e at base + e * these.
-inline constexpr size_t kMoeGuCodeBytes = 1024ull * 2048 / 2, kMoeGuScaleBytes = 1024ull * 2048 / 16;
-inline constexpr size_t kMoeDnCodeBytes = 2048ull * 512 / 2, kMoeDnScaleBytes = 2048ull * 512 / 16;
+inline constexpr size_t kMoeGuCodeBytes = 2ull * kMoeInner * kMoeHidden / 2, kMoeGuScaleBytes = 2ull * kMoeInner * kMoeHidden / 16;
+inline constexpr size_t kMoeDnCodeBytes = 1ull * kMoeHidden * kMoeInner / 2, kMoeDnScaleBytes = 1ull * kMoeHidden * kMoeInner / 16;
 
 // One layer's weights on the device.
 struct MoeLayer {

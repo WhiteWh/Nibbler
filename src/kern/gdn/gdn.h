@@ -9,15 +9,19 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::gdn {
 
 // Model sizes (spec 02 section 2). Head pairing in checkpoint order: value head h uses key head h / 2.
-inline constexpr int kHeads = 32;         // value heads
-inline constexpr int kKeyHeads = 16;
-inline constexpr int kDim = 128;          // width of a key head and of a value head
-inline constexpr int kQkv = 8192;         // channels of in_proj_qkv: q [16][128] | k [16][128] | v [32][128]
-inline constexpr int kValue = 4096;       // 32 x 128: width of z and of the output r
+inline constexpr int kHeads = geom::G::lin_value_heads;       // value heads
+inline constexpr int kKeyHeads = geom::G::lin_key_heads;
+inline constexpr int kDim = geom::G::lin_dim;        // width of a key head and of a value head
+inline constexpr int kQkv = (2 * kKeyHeads + kHeads) * kDim;       // channels of in_proj_qkv: q [16][128] | k [16][128] | v [32][128]
+inline constexpr int kValue = kHeads * kDim;     // 32 x 128: width of z and of the output r
 inline constexpr int kTaps = 4;
+// Qwen4 assumptions the kernels still hold pairing h / 2, cluster of 2.
+static_assert(kHeads == 2 * kKeyHeads, "gdn: value head h uses key head h / 2 ");
 
 // State of one layer for one slot (spec 02 5.1), f32: S[h][i][j] (i key dim, j value dim), then hist[3][8192] =
 // the raw in_proj_qkv rows of the three tokens before the next one (hist[2] newest).

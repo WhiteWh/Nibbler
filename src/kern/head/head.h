@@ -5,6 +5,7 @@
 #pragma once
 
 #include "src/kern/prod/prod.h"
+#include "src/model/geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +14,7 @@
 
 namespace fp4::kern {
 
-inline constexpr int kHeadVocab = 248320, kHeadHidden = 2048;
+inline constexpr int kHeadVocab = geom::G::vocab, kHeadHidden = geom::G::hidden;
 inline constexpr int kHeadMaxRows = 32;
 inline constexpr int kHeadMaxK = 32;                  // largest top-k per call (sampler 20, drafter 16, logprobs 20)
 inline constexpr int kHeadChunks = 128, kHeadChunk = kHeadVocab / kHeadChunks;   // 1,940 ids per chunk

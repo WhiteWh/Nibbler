@@ -8,13 +8,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::qsa {
 
 // Model sizes (spec 03 section 2).
-inline constexpr int kLayers = 10;        // full-attention layers (model layers 3, 7, ..., 39)
-inline constexpr int kHeads = 16;         // query heads; head h reads key/value head h / 8
-inline constexpr int kKvHeads = 2;
-inline constexpr int kDim = 256;          // head width
+inline constexpr int kLayers = geom::G::qsa_layers;      // full-attention layers (model layers 3, 7, ..., 39)
+inline constexpr int kHeads = geom::G::q_heads;       // query heads; head h reads key/value head h / 8
+inline constexpr int kKvHeads = geom::G::kv_heads;
+inline constexpr int kDim = geom::G::head_dim;        // head width
 inline constexpr int kQg = 2 * kHeads * kDim;   // q_proj rows: per head 256 query rows, then 256 gate rows (8192)
 inline constexpr int kKv = kKvHeads * kDim;     // k_proj and v_proj rows (512)
 inline constexpr int kIdxHeads = 4;       // index query heads
@@ -23,6 +25,7 @@ inline constexpr int kIk = kIdxHeads * kIdxDim + kIdxDim;   // index_qk_proj row
 inline constexpr int kGroup = 4;          // tokens per index group
 inline constexpr int kBudget = 512;       // groups a row selects once it sees more than 512 complete groups
 inline constexpr int kOut = kHeads * kDim;      // gated attention output u, the input of o_proj (4096)
+static_assert(kHeads / kKvHeads == 8, "qsa: one n8 mma tile per KV head");
 
 // Softmax plan (A3): a row's cells (ascending positions: every cell 0..T-1 while T <= 4 * budget + 3, else its
 // selected groups in ascending order, then the open group's 0..3 cells) are cut into chunks of kChunk cells, merged

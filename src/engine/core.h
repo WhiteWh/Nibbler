@@ -17,11 +17,12 @@
 #include "src/engine/memplan.h"
 #include "src/engine/mrope.h"
 #include "src/model/paths.h"
+#include "src/model/geometry.h"
 
 namespace fp4::engine {
 
-inline constexpr int kLayers = 40;
-inline constexpr int kVocab = 248320;
+inline constexpr int kLayers = geom::G::layers;
+inline constexpr int kVocab = geom::G::vocab;
 inline constexpr int kTopK = 20;            // candidates per pass from the head (sampler, logprobs)
 inline constexpr int kEndOfTurn = 248046;   // <|im_end|>
 inline constexpr int kEndOfText = 248044;   // <|endoftext|>
@@ -65,6 +66,7 @@ inline constexpr int kChunkBuckets[kChunkBucketCount] = {64, 256, 1024, 4096, 81
 // layers of a part are [p n, min(kLayers, (p + 1) n)): any n works, the last part may be shorter.
 // n = 0 keeps the layout before: kChunkParts parts of 4 layers, chunks of at most kPartChunk rows.
 inline constexpr int kChunkParts = 10;
+static_assert(kLayers % kChunkParts == 0, "engine: the n = 0 part layout cuts the layers into kChunkParts equal parts");
 inline constexpr int kPartRowLayers = 16384;
 inline constexpr int kPartLayersMax = 10;
 // Single-layer parts whose chunk ends beyond this position fall back to the next smaller bucket (its parts have 2+
