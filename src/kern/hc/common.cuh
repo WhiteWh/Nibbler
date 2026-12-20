@@ -10,6 +10,9 @@
 
 namespace fp4::hc::detail {
 
+static_assert(kRank == 256, "hc: the 48-CTA split of the gate network and the window smem are sized for rank 256");
+static_assert(kHidden == 2048, "hc: window.cu smem (BF16) and the chunk up-kernel (101376 B) are sized for 2048");
+
 using namespace fp4::kdev;
 
 constexpr int kWarps = kThreads / 32;

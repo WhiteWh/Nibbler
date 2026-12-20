@@ -42,3 +42,7 @@ set(FP4_ALL_COMPONENTS
     tests/engine
     tests/forward tests/forward/long tests/forward/vision tests/gate
 )
+# The hyper-connection kernel tests check the kernels cut for Qwen4; other geometries build src/kern/hc/generic.cu.
+if(NIBBLER_MODEL_FLASH_NEXT)
+    list(REMOVE_ITEM FP4_ALL_COMPONENTS tests/kern/hc)
+endif()
