@@ -28,7 +28,32 @@ struct Qwen4 {
     static constexpr int max_positions = 1048576;
 };
 
+struct FlashNext {
+    static constexpr const char* name = "qwen3.8-flash-next";
+    static constexpr int hidden = 2560;
+    static constexpr int layers = 48;
+    static constexpr int qsa_layers = 12;
+    static constexpr int gdn_layers = layers - qsa_layers;
+    static constexpr int vocab = 248320;
+    static constexpr int experts = 512;
+    static constexpr int top_k = 10;
+    static constexpr int moe_inner = 640;
+    static constexpr int shared_inner = 640;
+    static constexpr int hc_rank = 320;
+    static constexpr int q_heads = 24;
+    static constexpr int kv_heads = 2;
+    static constexpr int head_dim = 256;
+    static constexpr int lin_key_heads = 16;
+    static constexpr int lin_value_heads = 48;
+    static constexpr int lin_dim = 128;
+    static constexpr int max_positions = 262144;
+};
+
+#if defined(NIBBLER_MODEL_FLASH_NEXT)
+using G = FlashNext;
+#else
 using G = Qwen4;
+#endif
 
 static_assert(G::gdn_layers + G::qsa_layers == G::layers);
 static_assert(G::layers % 4 == 0, "full_attention_interval 4: every 4th layer is QSA");

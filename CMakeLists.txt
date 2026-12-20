@@ -68,6 +68,11 @@ if(NIBBLER_RELEASE)
 else()
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endif()
+# The model the engine is compiled for (src/model/geometry.h). OFF: Qwen4-35B-A3B.
+option(NIBBLER_MODEL_FLASH_NEXT "Compile for Qwen3.8-Flash-Next (port in progress, docs/port-flash-next.md)" OFF)
+if(NIBBLER_MODEL_FLASH_NEXT)
+    add_compile_definitions(NIBBLER_MODEL_FLASH_NEXT)
+endif()
 # Exact arithmetic (design A1): no contraction of a*b+c into one rounding unless the code asks for fmaf.
 add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 
