@@ -4706,9 +4706,9 @@ unsigned stage2_from_env() {
 }
 
 unsigned serve_stage2() {
-    // other geometries: the K8 dense forms that are not tied to Qwen4's shapes (hc e4m3, head2, the K8 shared expert
-    // and the 8-bit MoE forms are)
-    if constexpr (!hc::kTuned) return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY;
+    // other geometries: the forms that are not tied to Qwen4's shapes (hc e4m3, the K8 shared expert and the 8-bit
+    // MoE forms are)
+    if constexpr (!hc::kTuned) return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY | kStageHead;
     unsigned m = kStageServe;
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;

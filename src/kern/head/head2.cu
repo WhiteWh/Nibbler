@@ -19,12 +19,16 @@ namespace {
 constexpr int V = kHeadVocab, H = kHeadHidden, R = kHeadMaxRows, M = kHead2MaxCand;
 constexpr int kChunks = 485, kChunk = V / kChunks;   // 512 ids (32 tiles) per selection chunk
 static_assert(kChunk * kChunks == V);
-constexpr int kSteps = H / 64;                       // 32 chunks of 64 values along K
-constexpr uint32_t kLoOff = 32768;                   // low plane of a tile, after the high plane
+constexpr int kSteps = H / 64;                       // 32 chunks of 64 values along K (hidden 2048)
+constexpr uint32_t kLoOff = 16 * H;                  // low plane of a tile, after the high plane (32,768)
+constexpr int kPrepT = H / 8, kPrepW = kPrepT / 32;  // prep: 8 values per thread
+constexpr int kCvQ = H / 256;                        // convert: pieces of 8 values per lane
 // Slack of the bound beyond the low plane (README "Stage 2", condition 1): eps = s (min(e2 n2, 128 n1) + kKappa n1).
 // gamma = 4 (K/16 + 8 + 1) 2^-24 bounds one f32 mma chain over K = 2048 relative to sum |p| (2x the prod bound);
 // kKappa = 512 * 127 gamma (two high-plane chains) + 128 gamma (low chain) + 3.03 * 32768 * 2^-24 (final roundings).
-constexpr float kKappa = 2.14f;
+// K = 2048: 2.1338 -> 2.14; K = 2560 (Flash-Next): gamma = 676 2^-24, 2.6311 -> 2.64.
+constexpr float kKappa = H == 2048 ? 2.14f : 2.64f;
+static_assert(H == 2048 || H == 2560, "kKappa: work out the bound for this K");
 
 struct Scr {
     uint16_t* x16;   // [R][H] f16 activation rows
@@ -164,7 +168,7 @@ __device__ __forceinline__ float value_z(float s, float ph, float pl) { return _
 
 // ---- prep: f16 rows, their norms, the per-row state of the selection.
 template <class XT>
-__global__ void __launch_bounds__(256) prep_kernel(const XT* x, int ldx, int ncap, const int* n_live, const int* full_rows,
+__global__ void __launch_bounds__(kPrepT) prep_kernel(const XT* x, int ldx, int ncap, const int* n_live, const int* full_rows,
                                                    int full_all, Scr s) {
     ptx::pdl_trigger();
     ptx::pdl_wait();
@@ -194,19 +198,19 @@ __global__ void __launch_bounds__(256) prep_kernel(const XT* x, int ldx, int nca
     *reinterpret_cast<uint4*>(s.x16 + size_t(j) * H + 8 * tid) = make_uint4(o[0], o[1], o[2], o[3]);
 #pragma unroll
     for (int d = 16; d; d >>= 1) s1 += __shfl_xor_sync(0xffffffffu, s1, d), s2 += __shfl_xor_sync(0xffffffffu, s2, d);
-    __shared__ double r1[8], r2[8];
+    __shared__ double r1[kPrepW], r2[kPrepW];
     if ((tid & 31) == 0) r1[tid >> 5] = s1, r2[tid >> 5] = s2;
     __syncthreads();
     if (tid == 0) {
         double a = 0, b = 0;
-        for (int w = 0; w < 8; ++w) a += r1[w], b += r2[w];
+        for (int w = 0; w < kPrepW; ++w) a += r1[w], b += r2[w];
         // n1, n2 only enter the bounds: rounded up (a slack of 1e-9 relative covers the double sums' own rounding)
         s.norms[j] = make_float2(__double2float_ru(a * (1 + 1e-9)), __double2float_ru(__dsqrt_ru(b * (1 + 1e-9))));
         s.cnt[j] = 0;
         s.need[j] = full_all || (full_rows && full_rows[j] != 0);
         s.tau[j] = -INFINITY;
     }
-    for (int c = tid; c < kChunks; c += 256) s.cstat[size_t(j) * kChunks + c] = make_uint2(enc(-INFINITY), enc(-INFINITY));
+    for (int c = tid; c < kChunks; c += kPrepT) s.cstat[size_t(j) * kChunks + c] = make_uint2(enc(-INFINITY), enc(-INFINITY));
 }
 
 // ---- pass 1, persistent: warp w starts with tile w, then claims tiles from a counter (reset by prep); the unit
@@ -223,7 +227,7 @@ __global__ void __launch_bounds__(256) pass1p_kernel(const uint8_t* planes, cons
     int next = -1;   // the tile after the current one (claimed after the wait)
     auto rows = [&](int T, const uint8_t*& rg, const uint8_t*& rg8) {
         const uint8_t* tile = planes + size_t(T) * kHead2TileBytes;
-        rg = tile + g * 2048, rg8 = tile + (g + 8) * 2048;
+        rg = tile + g * H, rg8 = tile + (g + 8) * H;
     };
     auto claim = [&]() {
         int v = 0;
@@ -334,7 +338,7 @@ __global__ void __launch_bounds__(256) full_kernel(const uint8_t* planes, const 
         const uint16_t* xp[NT];
         int ncol = nc;
         float dh[NT][4], dl[NT][4];
-        tile_chain<2, NT, 2>(tile + g * 2048, tile + (g + 8) * 2048, t, xp, ncol, dh, dl, [&] {
+        tile_chain<2, NT, 2>(tile + g * H, tile + (g + 8) * H, t, xp, ncol, dh, dl, [&] {
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) xp[nt] = 8 * nt + g < nc ? s.x16 + size_t(fl[8 * nt + g]) * H : nullptr;
         });
@@ -509,14 +513,14 @@ __global__ void __launch_bounds__(32 * kRsWarps) rescore_kernel(const uint8_t* p
     // every row this warp will rescore into L2 first (2 KB per plane): the chains below then wait for L2, not DRAM
     for (int q = q0; 16 * q < c; q += kRsY * kRsWarps)
         if (lane < 16 && 16 * q + lane < c) {
-            const uint8_t* r = planes + size_t(row_ids[16 * q + lane] >> 4) * kHead2TileBytes + (row_ids[16 * q + lane] & 15) * 2048;
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], 2048;" ::"l"(r) : "memory");
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], 2048;" ::"l"(r + kLoOff) : "memory");
+            const uint8_t* r = planes + size_t(row_ids[16 * q + lane] >> 4) * kHead2TileBytes + (row_ids[16 * q + lane] & 15) * H;
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(r), "n"(H) : "memory");
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(r + kLoOff), "n"(H) : "memory");
         }
     for (int q = q0; 16 * q < c; q += kRsY * kRsWarps) {
         const int ia = 16 * q + g, ib = ia + 8;
         const int va = ia < c ? row_ids[ia] : 0, vb = ib < c ? row_ids[ib] : 0;
-        auto row_ptr = [&](int v) { return planes + size_t(v >> 4) * kHead2TileBytes + (v & 15) * 2048; };
+        auto row_ptr = [&](int v) { return planes + size_t(v >> 4) * kHead2TileBytes + (v & 15) * H; };
         const uint16_t* xp[1];
         int ncol = 1;
         float dh[1][4], dl[1][4];
@@ -566,9 +570,9 @@ __global__ void __launch_bounds__(512) convert_kernel(uint8_t* head, float2* tab
     const int T = blockIdx.x, r = threadIdx.x >> 5, lane = threadIdx.x & 31;
     uint8_t* tile = head + size_t(T) * kHead2TileBytes;
     const uint16_t* row = reinterpret_cast<const uint16_t*>(tile) + r * H;   // BF16 row r of the tile
-    float w[64];
+    float w[8 * kCvQ];
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
+    for (int q = 0; q < kCvQ; ++q) {
         const uint4 u = *reinterpret_cast<const uint4*>(row + 256 * q + 8 * lane);
         const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
@@ -577,14 +581,14 @@ __global__ void __launch_bounds__(512) convert_kernel(uint8_t* head, float2* tab
     }
     float amax = 0.f;
 #pragma unroll
-    for (int i = 0; i < 64; ++i) amax = fmaxf(amax, fabsf(w[i]));
+    for (int i = 0; i < 8 * kCvQ; ++i) amax = fmaxf(amax, fabsf(w[i]));
 #pragma unroll
     for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
     const float sc = amax > 0.f ? __fdiv_rn(amax, float(kHead2CodeMax)) : 1.f;
-    uint32_t hw[16], lw[16];
+    uint32_t hw[2 * kCvQ], lw[2 * kCvQ];
     int ssq = 0;
 #pragma unroll
-    for (int i = 0; i < 64; i += 4) {
+    for (int i = 0; i < 8 * kCvQ; i += 4) {
         uint32_t hb = 0, lb = 0;
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -600,9 +604,9 @@ __global__ void __launch_bounds__(512) convert_kernel(uint8_t* head, float2* tab
     for (int d = 16; d; d >>= 1) ssq += __shfl_xor_sync(0xffffffffu, ssq, d);
     __syncthreads();   // every row of the tile is in registers: the tile's bytes may be overwritten
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        *reinterpret_cast<uint2*>(tile + r * 2048 + 256 * q + 8 * lane) = make_uint2(hw[2 * q], hw[2 * q + 1]);
-        *reinterpret_cast<uint2*>(tile + kLoOff + r * 2048 + 256 * q + 8 * lane) = make_uint2(lw[2 * q], lw[2 * q + 1]);
+    for (int q = 0; q < kCvQ; ++q) {
+        *reinterpret_cast<uint2*>(tile + r * H + 256 * q + 8 * lane) = make_uint2(hw[2 * q], hw[2 * q + 1]);
+        *reinterpret_cast<uint2*>(tile + kLoOff + r * H + 256 * q + 8 * lane) = make_uint2(lw[2 * q], lw[2 * q + 1]);
     }
     if (lane == 0) table[T * 16 + r] = make_float2(sc, __double2float_ru(__dsqrt_rn(double(ssq) + 1.0)));
 }
@@ -624,8 +628,8 @@ cudaError_t go(Kn kernel, dim3 grid, int block, cudaStream_t st, bool pdl, A... 
 cudaError_t launch_prep(XFmt xf, const void* h, int ldh, int ncap, const int* n_live, const int* full_rows, int full_all,
                         const Scr& s, cudaStream_t st, bool pdl) {
     if (xf == XFmt::f32)
-        return go(prep_kernel<float>, dim3(ncap), 256, st, pdl, static_cast<const float*>(h), ldh, ncap, n_live, full_rows, full_all, s);
-    return go(prep_kernel<uint16_t>, dim3(ncap), 256, st, pdl, static_cast<const uint16_t*>(h), ldh, ncap, n_live, full_rows,
+        return go(prep_kernel<float>, dim3(ncap), kPrepT, st, pdl, static_cast<const float*>(h), ldh, ncap, n_live, full_rows, full_all, s);
+    return go(prep_kernel<uint16_t>, dim3(ncap), kPrepT, st, pdl, static_cast<const uint16_t*>(h), ldh, ncap, n_live, full_rows,
               full_all, s);
 }
 
@@ -636,7 +640,8 @@ cudaError_t launch_pass1(const Head2& m, int ncap, const int* n_live, const Scr&
     // high plane faster: 255-269 GB/s against 235-246 with one tile per warp); above, compute needs 2 CTAs per SM.
     const int ctas = g_head2_p1_ctas > 0 ? g_head2_p1_ctas : (ncap <= 8 ? 1 : 2);
     const int grid = 48 * ctas, th = 32 * g_head2_p1_warps;
-    if (g_head2_p1_g == 16) {
+    if constexpr (kSteps % 16 == 0)   // G = 16 units only where they divide the steps
+        if (g_head2_p1_g == 16) {
         switch ((ncap + 7) / 8) {
         case 1: return go(pass1p_kernel<1, 16, STATS>, dim3(grid), th, st, pdl, p, m.table, ncap, n_live, s, out, ldo);
         case 2: return go(pass1p_kernel<2, 16, STATS>, dim3(grid), th, st, pdl, p, m.table, ncap, n_live, s, out, ldo);

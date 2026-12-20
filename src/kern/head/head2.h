@@ -19,7 +19,7 @@ namespace fp4::kern {
 // at T * 65,536: the high plane [16][2048] (32 KB) then the low plane [16][2048] (32 KB). Weight (v, i) is
 // s_v * (256 h + l) with h = hi - 128 in [-127, 127] and l = lo - 128 in [-128, 127] (bytes in offset binary).
 inline constexpr int kHead2Tiles = kHeadVocab / 16;
-inline constexpr size_t kHead2TileBytes = 65536;
+inline constexpr size_t kHead2TileBytes = size_t(32) * kHeadHidden;   // 65,536 for hidden 2048
 inline constexpr int kHead2MaxCand = 2048;   // rescored ids per row; a larger candidate set runs the full pass
 inline constexpr int kHead2CodeMax = 32639;  // |256 h + l| <= this, so h fits [-127, 127]
 
