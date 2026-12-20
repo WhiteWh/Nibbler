@@ -28,6 +28,7 @@
 #include "src/engine/core.h"
 #include "src/engine/generate.h"
 #include "src/engine/sampler.h"
+#include "src/model/geometry.h"
 #include "src/model/paths.h"
 #include "src/text/tokenizer.h"
 
@@ -74,6 +75,7 @@ int usage() {
         "  (weights in the server's precision set unless NIBBLER_STAGE2 / NIBBLER_STAGE choose another)\n"
         "  --no-draft --max-window W           one row per round / at most W rows per round (default drafts, 32)\n"
         "  --no-dflash --no-lookup             drafts from prompt-lookup only / DFlash 2 only\n"
+        "  --no-drafter                        do not load DFlash 2 (models without one: the default)\n"
         "  --no-chunks                         prompt in 32-row windows instead of chunks of up to 4,096\n"
         "  --ctx N --kv-gib G --quiet\n"
         "  --models D                          models folder (D\\qwen4-nvfp4, D\\dflash2, D\\w4\\dense-nvfp4.safetensors;\n"
@@ -126,6 +128,7 @@ int main(int argc, char** argv) {
         else if (a == "--quiet") o.verbose = false;
         else if (a == "--no-draft") draft = false;
         else if (a == "--no-dflash") dflash = false;
+        else if (a == "--no-drafter") dflash = false, o.drafter = false;
         else if (a == "--no-lookup") lookup = false;
         else if (a == "--no-chunks") chunks = false;
         else if (a == "--max-window" && more) max_window = std::atoi(argv[++i]);
@@ -136,6 +139,7 @@ int main(int argc, char** argv) {
         std::printf("Philox known-answer vectors FAIL\n");
         return 1;
     }
+    if (!geom::G::has_dflash) dflash = false, o.drafter = false;   // no DFlash 2 drafter exists for this model
     const model::ModelPaths mp = model::find_models(mf, exe_dir());
     o.model_dir = mp.model_dir, o.drafter_dir = mp.drafter_dir, o.w4_file = mp.w4_file;
     if (o.verbose) std::printf("model files: %s\n", model::describe_models(mp).c_str());

@@ -14,6 +14,8 @@ constexpr int kGatherThreads = kHeads * kParts;    // 16 bytes per thread
 constexpr int kGridRows = 4;                  // rows in flight per thread of the persistent gather
 constexpr int kMixThreads = kHidden / 8;     // 8 values of one stream per thread
 constexpr int kMixCtas = kMaxWindow * 4;      // CTA (row j, stream s) = (b / 4, b % 4), at most (grid barrier)
+// CTAs per SM the compiler must fit: all kMixCtas resident on 48 SMs (grid barrier) takes 3 at kHidden 2560
+constexpr int kMixMinBlocks = kMixThreads <= 256 ? 2 : 3;
 
 // What one launch of the mix kernel does: a window (N into the ring, grid barrier, conv) or one of the two halves of
 // a prompt sub-chunk (no grid barrier: kRing writes N, kConv recomputes H, G, N with the same bits and reads the taps).
@@ -168,7 +170,7 @@ __device__ __forceinline__ void cta_sum(float (&v)[NV], float* red) {
 // R16 (prompt_r16, Mix::R16 set): BF16 streams; a template flag so that the f32 kernel (windows, every other chunk)
 // stays the code it was.
 template <bool R16>
-__global__ void __launch_bounds__(kMixThreads, 2) mix_kernel(const Mix a, const int base, const int ncap, const MixMode mode) {
+__global__ void __launch_bounds__(kMixThreads, kMixMinBlocks) mix_kernel(const Mix a, const int base, const int ncap, const MixMode mode) {
     __shared__ float red1[kMixThreads / 32 * 3], red2[kMixThreads / 32];
     const int tid = threadIdx.x, b = blockIdx.x, j = base + (b >> 2), s = b & 3;
     const int d0 = 8 * tid, c0 = s * kHidden + d0;   // this thread's 8 channels

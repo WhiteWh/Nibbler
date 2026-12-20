@@ -4673,6 +4673,7 @@ unsigned stage2_from_env() {
 }
 
 unsigned serve_stage2() {
+    if constexpr (!hc::kTuned) return 0u;   // the stage-2 forms exist for the Qwen4 shapes only (other geometries: stage 1)
     unsigned m = kStageServe;
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;

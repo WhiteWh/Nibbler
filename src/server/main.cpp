@@ -25,6 +25,7 @@
 #include <string>
 
 #include "src/json/writer.h"
+#include "src/model/geometry.h"
 #include "src/model/paths.h"
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
@@ -371,7 +372,7 @@ int main(int argc, char** argv) {
 #ifdef FP4_WITH_ENGINE
         const fp4::model::ModelPaths pp = fp4::model::find_models(mf, exe_dir());
         std::string json;
-        if (std::string missing = fp4::model::missing_model_file(pp, true, true); !missing.empty()) {
+        if (std::string missing = fp4::model::missing_model_file(pp, true, fp4::geom::G::has_dflash); !missing.empty()) {
             while (!missing.empty() && (missing.back() == '\n' || missing.back() == '\r')) missing.pop_back();
             json = plan_error(missing);
         } else {
@@ -390,7 +391,7 @@ int main(int argc, char** argv) {
     const fp4::model::ModelPaths mp = fp4::model::find_models(mf, exe_dir());
     std::printf("nibbler: model files: %s\n", fp4::model::describe_models(mp).c_str());
     std::fflush(stdout);
-    if (const std::string missing = fp4::model::missing_model_file(mp, !fake, true); !missing.empty()) {
+    if (const std::string missing = fp4::model::missing_model_file(mp, !fake, fp4::geom::G::has_dflash); !missing.empty()) {
         std::fprintf(stderr, "nibbler: %s", missing.c_str());
         return 1;
     }
