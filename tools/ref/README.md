@@ -8,6 +8,7 @@ Independent numpy programs written from the specs, to test the engine against. R
 | `tokenizer_ref.py` | tokenizer reference (spec 09, part A), checked against `tests/golden/basalt/tokenize*.json` |
 | `forward_ref.py` | the text model, token ids to per-layer streams and logits (specs 01-07), milestone M1 |
 | `drafter_ref.py` | the DFlash 2 drafter (spec 08 section 4: commit, block, candidates, selector, walk), milestone M5 |
+| `forward_ref_fn.py` | `forward_ref.py` with every size from `config.json`, for Qwen3.8-Flash-Next; local and Hugging Face checkpoints |
 
 ## forward_ref.py
 
@@ -80,6 +81,52 @@ own safetensors reader can open it. `__metadata__` describes the contents in wor
 - `spread` (`--emulate-a1`): top-1 equal 16/16, but streams up to rel. L2 0.35 and logits up to 3.3 apart: in layer 10
   one earlier token's routing flips and GDN and attention carry that to later rows. Bounds of rel. L2 1e-2 / logits
   0.05 against this reference do not hold for an engine with A1 rounding.
+
+## forward_ref_fn.py (Flash-Next)
+
+The same reference with no Qwen4 size left in it: hidden size, layers and layer types, heads, GDN key and value
+heads, experts and top-k, the indexer budget, rotary width and theta, the n-gram table (rows per shard and row width
+from the shard's shape; hash multipliers, head sizes and offsets from their tensors) all come from `config.json` and
+the tensor shapes, which are checked against each other before the first token. The arithmetic and the order of every
+float64 sum are `forward_ref.py`'s; the number helpers (`r32`, `decode_qs`, `E4M3`, `bf16_to_f64`, ...), the product,
+the hyper-connection write and the NVFP4 expert are imported from it. The PLE gate divides by `sqrt(hidden_size)`
+(spec 06, configuration table: `hidden_size` gives "gate scale 1/sqrt(2048)"). The n-gram `weight_scale` is read as
+stored: F32 in Qwen4, BF16 in Flash-Next (0.00019931793212890625).
+
+Qwen3.8-Flash-Next (`nvidia/Qwen3.8-Flash-Next-NVFP4`) against Qwen4: hidden 2560 (streams 4 x 2560), 48 layers (12
+attention, every 4th), 512 experts top-10 of width 640, shared expert 640, `hc_lowrank` 320, 24 query heads on 2 KV
+heads (head h reads KV head h // 12), 48 GDN value heads on 16 key heads (h // 3), n-gram table 128 x [2500012, 160]
+(16 heads x 160 = 2560), `max_position_embeddings` 262144. Also new in its config, without effect on this reference:
+`norm_topk_prob: true` (Qwen4's class default), `number_of_conv_states: 3` (= `ngram_size`, refused otherwise), an
+FP8 MTP layer (not used). The tokenizer is Qwen4's: Flash-Next's `tokenizer.json` has the same 248,044 tokens (byte
+for byte against `tiktoken.model`), merges, split pattern and specials; it only adds an NFC normalizer.
+
+Checkpoints, both with `forward_ref.Checkpoint`'s interface (`dir`, `t`, `raw`, `w`):
+
+- `LocalCheckpoint(dir)`: the table from the safetensors headers of the folder's files (no tsv), memory maps.
+- `HFCheckpoint(repo, revision)`: the commit is pinned from the Hugging Face API; the table from the remote headers
+  (HTTP Range); each tensor fetched on first use and cached one file per tensor under
+  `/srv/ai/models/hf/fn-oracle-cache/<repo>/<commit>/`; neighbouring tensors in one request, big ones over 8
+  connections, the next layer fetched while this one computes. The token embedding and the 128 n-gram shards are
+  read row by row. Above 25 GB the oldest routed experts are evicted.
+
+| Command | What | Time on this machine |
+| --- | --- | --- |
+| `compare --model-dir /srv/ai/models/hf/nibbler-qwen4 IDS` | `forward_ref.Model` and this one on a local Qwen4 checkpoint: logits and final h bitwise equal, top-10 equal; exit 0/1 | 19 ids: 29 s + 14 s |
+| `run --text "..." [--text "..."]` | Flash-Next from Hugging Face: top-10 next tokens per prompt, bytes downloaded | cold: 20 min, 20.7 GB for 19 rows; warm: 50 s for 5 rows |
+| `run --model-dir DIR IDS` | the same on a local checkpoint | |
+
+Run it under a memory limit: `systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=0 python -I ...`
+(peak RSS 3.7 GB for Flash-Next, mostly mapped cache files). Without the `regex` module `--text` takes ASCII only.
+
+Results (2026-12-20):
+
+- Qwen4 (NVIDIA's stock checkpoint): 19 ids (a Python docstring prompt) and 5 ids (`The capital of France is`):
+  logits bitwise equal at every position; ' Paris' -1.115.
+- Flash-Next, one forward over three prompts (commit fc694b54): `The capital of France is` -> ' Paris' -0.812
+  ('\n\n' -2.440, ' a' -3.158, ' London' -3.371); `def add(a, b):\n    return` -> ' a' -0.057 (' (' -4.061);
+  `The opposite of hot is` -> ' cold' -0.904 ('\n\n' -2.429). The France prompt alone (warm cache) gives the same
+  log-probabilities.
 
 ## drafter_ref.py
 
