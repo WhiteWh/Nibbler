@@ -65,7 +65,7 @@ inline constexpr int kChunkBuckets[kChunkBucketCount] = {64, 256, 1024, 4096, 81
 // smaller bucket (a read's last chunk) gets parts of up to kPartLayersMax layers in the same row-layer budget. The
 // layers of a part are [p n, min(kLayers, (p + 1) n)): any n works, the last part may be shorter.
 // n = 0 keeps the layout before: kChunkParts parts of 4 layers, chunks of at most kPartChunk rows.
-inline constexpr int kChunkParts = 10;
+inline constexpr int kChunkParts = kLayers / 4;   // 10 for Qwen4's 40 layers, 12 for Flash-Next's 48
 static_assert(kLayers % kChunkParts == 0, "engine: the n = 0 part layout cuts the layers into kChunkParts equal parts");
 inline constexpr int kPartRowLayers = 16384;
 inline constexpr int kPartLayersMax = 10;

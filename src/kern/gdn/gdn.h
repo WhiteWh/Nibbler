@@ -20,8 +20,16 @@ inline constexpr int kDim = geom::G::lin_dim;        // width of a key head and 
 inline constexpr int kQkv = (2 * kKeyHeads + kHeads) * kDim;       // channels of in_proj_qkv: q [16][128] | k [16][128] | v [32][128]
 inline constexpr int kValue = kHeads * kDim;     // 32 x 128: width of z and of the output r
 inline constexpr int kTaps = 4;
-// Qwen4 assumptions the kernels still hold pairing h / 2, cluster of 2.
-static_assert(kHeads == 2 * kKeyHeads, "gdn: value head h uses key head h / 2 ");
+// Value heads per key head (Qwen4 2, Flash-Next 3): value head h uses key head h / kGroup. The chunk scan runs one
+// cluster of kGroup CTAs per key head; the q / k share over DSMEM (README "q / k once per key head") needs kGroup 2.
+inline constexpr int kGroup = kHeads / kKeyHeads;
+static_assert(kHeads % kKeyHeads == 0 && kGroup >= 2 && kGroup <= 8, "gdn: value heads grouped per key head, cluster <= 8");
+inline constexpr int kOffK = kKeyHeads * kDim;          // first k channel of in_proj_qkv (2048)
+inline constexpr int kOffV = 2 * kKeyHeads * kDim;      // first v channel (4096)
+static_assert(kQkv % (8 * kDim) == 0, "gdn prep: 8 warps of one 128-channel group per CTA");
+inline constexpr int kPrepCtas = kQkv / (8 * kDim);    // 8 (Qwen4), 10 (Flash-Next)
+// Window and commit: CTA h shifts the history channels [h kHistPer, (h + 1) kHistPer) (the last one fewer)
+inline constexpr int kHistPer = (kQkv + kHeads - 1) / kHeads;
 
 // State of one layer for one slot (spec 02 5.1), f32: S[h][i][j] (i key dim, j value dim), then hist[3][8192] =
 // the raw in_proj_qkv rows of the three tokens before the next one (hist[2] newest).

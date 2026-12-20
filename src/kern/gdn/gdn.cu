@@ -45,7 +45,21 @@ __device__ __forceinline__ void st_release(unsigned* p, unsigned v) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 constexpr unsigned kRowsDone = 0x40000000u;   // = kern::kRowsDone (prod.h)
-constexpr int kPublishRows = 64;              // progress words move in steps of 64 rows (the gated tiles take 128)
+constexpr int kPublishRows = 64;
+// Key head of value head h and its rank in the key head's cluster (shifts and masks for Qwen4's pairs: the same code)
+__device__ __forceinline__ int key_head(int h) { if constexpr (kGroup == 2) return h >> 1; else return h / kGroup; }
+__device__ __forceinline__ int group_rank(int h) { if constexpr (kGroup == 2) return h & 1; else return h % kGroup; }
+// The q (rank 0) or k (rank 1) channels of key head kh whose history CTA `rank` shifts; -1: none (ranks 2..)
+__device__ __forceinline__ int hist_qk(int rank, int kh) {
+    if constexpr (kGroup == 2) return rank ? kOffK + kh * kDim : kh * kDim;
+    else return rank == 0 ? kh * kDim : rank == 1 ? kOffK + kh * kDim : -1;
+}
+__device__ __forceinline__ bool has_qk(int cq) { if constexpr (kGroup == 2) return true; else return cq >= 0; }
+// End of the history channels CTA h shifts in window and commit mode
+__device__ __forceinline__ int hist_hi(int h) {
+    if constexpr (kQkv % kHeads == 0) return (h + 1) * kHistPer;
+    else return min(kQkv, (h + 1) * kHistPer);
+}              // progress words move in steps of 64 rows (the gated tiles take 128)
 __device__ __forceinline__ void cluster_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
 __device__ __forceinline__ void cluster_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 
@@ -456,18 +470,20 @@ __global__ void __launch_bounds__(256) prep_kernel(Layer L) {
     if (!(flags & kInPlace)) *reinterpret_cast<float4*>(st + kRowM + c0) = x[kTaps - 1];
     float y[1][4], inv[1];
     conv_silu_n(cw, {x[0], x[1], x[2]}, {x[3]}, y);
-    if (g < 32) l2_inv_n(y, inv);
-    if (g < 16) {
+    if (g < 2 * kKeyHeads) l2_inv_n(y, inv);
+    if (g < kKeyHeads) {
         *reinterpret_cast<float4*>(L.qs + (size_t)row * (kKeyHeads * kDim) + c0) = q_scaled(y[0], inv[0]);
-    } else if (g < 32) {
-        *reinterpret_cast<float4*>(st + kRowKn + (c0 - 2048)) = k_normed(y[0], inv[0]);
+    } else if (g < 2 * kKeyHeads) {
+        *reinterpret_cast<float4*>(st + kRowKn + (c0 - kOffK)) = k_normed(y[0], inv[0]);
     } else {
-        *reinterpret_cast<float4*>(st + kRowV + (c0 - 4096)) = make_float4(y[0][0], y[0][1], y[0][2], y[0][3]);
+        *reinterpret_cast<float4*>(st + kRowV + (c0 - kOffV)) = make_float4(y[0][0], y[0][1], y[0][2], y[0][3]);
     }
-    if (blockIdx.x == 0 && warp == 0) {   // gates of head h = lane
-        const int h = lane;
-        gates(L.b[(size_t)row * L.ld_b + h], L.a[(size_t)row * L.ld_a + h], bf16f(L.w.dt_bias[h]),
-              bf16f(L.w.a_log[h]), st[kRowDec + h], st[kRowBeta + h]);
+    // gates of head h = 32 warp + lane (one warp for Qwen4's 32 heads)
+    if (blockIdx.x == 0 && (kHeads == 32 ? warp == 0 : warp * 32 < kHeads)) {
+        const int h = kHeads == 32 ? lane : warp * 32 + lane;
+        if (kHeads % 32 == 0 || h < kHeads)
+            gates(L.b[(size_t)row * L.ld_b + h], L.a[(size_t)row * L.ld_a + h], bf16f(L.w.dt_bias[h]),
+                  bf16f(L.w.a_log[h]), st[kRowDec + h], st[kRowBeta + h]);
     }
 }
 
@@ -540,10 +556,10 @@ __device__ __forceinline__ void norm_rows(const float (&o)[kTile][kDim], const f
 template <int MODE, bool SHARE = false>
 __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     __shared__ __align__(16) Smem sm;
-    constexpr bool kShare = MODE == kChunkMode && SHARE;
+    constexpr bool kShare = MODE == kChunkMode && SHARE && kGroup == 2;
     __shared__ __align__(8) unsigned long long mb_in[2], mb_back[2];
     pdl_trigger();
-    const int h = blockIdx.x, kh = h >> 1, tid = threadIdx.x;
+    const int h = blockIdx.x, kh = key_head(h), tid = threadIdx.x;
     uint32_t rank = 0;
     if constexpr (kShare) {
         rank = cluster_rank();
@@ -579,7 +595,7 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
     int c0 = 0;
     if constexpr (MODE == kChunkMode) {
         if (!consumer && pw < 3 && !recv) {
-            c0 = (pw == 0 ? kh * kDim : pw == 1 ? 2048 + kh * kDim : 4096 + h * kDim) + lane * 4;
+            c0 = (pw == 0 ? kh * kDim : pw == 1 ? kOffK + kh * kDim : kOffV + h * kDim) + lane * 4;
             load_conv(L.w.conv, c0, cw);
         }
     }
@@ -814,25 +830,25 @@ __global__ void __launch_bounds__(kThreads) scan_kernel(Layer L) {
         if (pk > 0 || write_state) {
             const float* pm = pk > 0 ? stage_of(L, buf ^ 1) + (size_t)sp->prow0 * kRowFloats + kRowM : nullptr;
             hist_shift_lazy(hist, pm, pk > 0 ? sp->palt : 1, pk, L.m + (size_t)row0 * L.ld_m, L.ld_m, write_state ? n : 0,
-                            h * (kQkv / kHeads), (h + 1) * (kQkv / kHeads), tid, kThreads);
+                            h * kHistPer, hist_hi(h), tid, kThreads);
         }
         return;
     }
     if (!write_state) return;
     if constexpr (MODE == kChunkMode) {
-        // Both CTAs of the cluster (the two value heads of key head kh) have read their hist: shift the channels only
-        // this CTA owns, v of head h and q (h even) or k (h odd) of key head kh.
+        // Every CTA of the cluster (the kGroup value heads of key head kh) has read its hist: shift the channels only
+        // this CTA owns, v of head h and q (rank 0) or k (rank 1) of key head kh.
         cluster_wait();
-        const int cq = (h & 1) ? 2048 + kh * kDim : kh * kDim;
+        const int cq = hist_qk(group_rank(h), kh);
         if (snap > 0 && snap <= n) {   // before the shift below: the same thread reads each channel's old hist first
             float* sh = L.snap + kStateS;
-            hist_snap(hist, sh, L.m, L.ld_m, row0, snap, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
-            hist_snap(hist, sh, L.m, L.ld_m, row0, snap, cq, cq + kDim, tid, kThreads);
+            hist_snap(hist, sh, L.m, L.ld_m, row0, snap, kOffV + h * kDim, kOffV + (h + 1) * kDim, tid, kThreads);
+            if (has_qk(cq)) hist_snap(hist, sh, L.m, L.ld_m, row0, snap, cq, cq + kDim, tid, kThreads);
         }
-        hist_shift(hist, L.m, L.ld_m, row0, n, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
-        hist_shift(hist, L.m, L.ld_m, row0, n, cq, cq + kDim, tid, kThreads);
+        hist_shift(hist, L.m, L.ld_m, row0, n, kOffV + h * kDim, kOffV + (h + 1) * kDim, tid, kThreads);
+        if (has_qk(cq)) hist_shift(hist, L.m, L.ld_m, row0, n, cq, cq + kDim, tid, kThreads);
     } else {
-        hist_shift(hist, stage_of(L, buf) + kRowM, kRowFloats, row0, n, h * (kQkv / kHeads), (h + 1) * (kQkv / kHeads),
+        hist_shift(hist, stage_of(L, buf) + kRowM, kRowFloats, row0, n, h * kHistPer, hist_hi(h),
                    tid, kThreads, nchain, take);
     }
 }
@@ -1190,7 +1206,7 @@ __global__ void __launch_bounds__(kThreads, 1) wy_kernel(Layer L) {
     wy::Smem& sm = *reinterpret_cast<wy::Smem*>(wy_smem);
     using wy::kRun;
     pdl_trigger();
-    const int h = blockIdx.x, kh = h >> 1, tid = threadIdx.x;
+    const int h = blockIdx.x, kh = key_head(h), tid = threadIdx.x;
     const Slot* sp = L.slots + blockIdx.y;
     const int n = sp->nrows, row0 = sp->row0;   // host-written: legal before the wait
     float* S = L.state_base + (size_t)sp->state * L.state_stride;
@@ -1206,7 +1222,7 @@ __global__ void __launch_bounds__(kThreads, 1) wy_kernel(Layer L) {
     float cw[4][kTaps] = {};
     int c0 = 0;
     if (!consumer && pw < 3) {
-        c0 = (pw == 0 ? kh * kDim : pw == 1 ? 2048 + kh * kDim : 4096 + h * kDim) + lane * 4;
+        c0 = (pw == 0 ? kh * kDim : pw == 1 ? kOffK + kh * kDim : kOffV + h * kDim) + lane * 4;
         load_conv(L.w.conv, c0, cw);
     }
     if (!consumer)
@@ -1343,14 +1359,14 @@ __global__ void __launch_bounds__(kThreads, 1) wy_kernel(Layer L) {
     // hist as chunk(): both CTAs of the cluster have read theirs; shift the channels this CTA owns (v of head h, q or k
     // of key head kh), the snapshot's hist first
     cluster_wait();
-    const int cqk = (h & 1) ? 2048 + kh * kDim : kh * kDim;
+    const int cqk = hist_qk(group_rank(h), kh);
     if (snap > 0 && snap <= n) {
         float* sh = L.snap + kStateS;
-        hist_snap(hist, sh, L.m, L.ld_m, row0, snap, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
-        hist_snap(hist, sh, L.m, L.ld_m, row0, snap, cqk, cqk + kDim, tid, kThreads);
+        hist_snap(hist, sh, L.m, L.ld_m, row0, snap, kOffV + h * kDim, kOffV + (h + 1) * kDim, tid, kThreads);
+        if (has_qk(cqk)) hist_snap(hist, sh, L.m, L.ld_m, row0, snap, cqk, cqk + kDim, tid, kThreads);
     }
-    hist_shift(hist, L.m, L.ld_m, row0, n, 4096 + h * kDim, 4096 + (h + 1) * kDim, tid, kThreads);
-    hist_shift(hist, L.m, L.ld_m, row0, n, cqk, cqk + kDim, tid, kThreads);
+    hist_shift(hist, L.m, L.ld_m, row0, n, kOffV + h * kDim, kOffV + (h + 1) * kDim, tid, kThreads);
+    if (has_qk(cqk)) hist_shift(hist, L.m, L.ld_m, row0, n, cqk, cqk + kDim, tid, kThreads);
 }
 
 cudaError_t launch(const void* f, dim3 grid, dim3 block, const Layer& L, cudaStream_t s, bool pdl, int cluster = 1,
@@ -1385,7 +1401,7 @@ cudaError_t launch(const void* f, dim3 grid, dim3 block, const Layer& L, cudaStr
 
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
-    return launch((const void*)prep_kernel, dim3(8, rows_cap), dim3(256), L, s, pdl);
+    return launch((const void*)prep_kernel, dim3(kPrepCtas, rows_cap), dim3(256), L, s, pdl);
 }
 
 cudaError_t window(const Layer& L, cudaStream_t s, bool pdl) {
@@ -1402,8 +1418,8 @@ cudaError_t chunk(const Layer& L, cudaStream_t s, bool pdl) {
         const char* e = std::getenv("NIBBLER_GDN_KSHARE");
         return !(e && e[0] == '0' && e[1] == 0);
     }();
-    const void* f = share ? (const void*)scan_kernel<kChunkMode, true> : (const void*)scan_kernel<kChunkMode, false>;
-    return launch(f, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2);
+    const void* f = share && kGroup == 2 ? (const void*)scan_kernel<kChunkMode, true> : (const void*)scan_kernel<kChunkMode, false>;
+    return launch(f, dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, kGroup);
 }
 
 bool chunk_wy_split() {
@@ -1425,7 +1441,7 @@ cudaError_t chunk_wy(const Layer& L, cudaStream_t s, bool pdl, int split) {
     }();
     if (set != cudaSuccess) return set;
     const bool sp = split < 0 ? chunk_wy_split() : split > 0;
-    return launch(k[sp ? 1 : 0], dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, 2,
+    return launch(k[sp ? 1 : 0], dim3(kHeads, L.max_slots), dim3(kThreads), L, s, pdl, kGroup,
                   sizeof(wy::Smem));
 }
 

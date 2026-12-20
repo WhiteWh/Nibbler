@@ -256,13 +256,16 @@ __device__ __forceinline__ int row_cells(int pos, int budget) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // prep: one CTA per row, warp roles 0..15 query heads, 16..17 key/value heads, 18..21 index query heads, 22 raw
-// index key and group key. Rows below hist_rows also zero their score histogram.
-constexpr int kPrepWarps = 23;
+// index key and group key (Qwen4; the same roles in this order for other head counts). Rows below hist_rows also
+// zero their score histogram.
+constexpr int kWKv = kHeads, kWIdx = kWKv + kKvHeads, kWRaw = kWIdx + kIdxHeads;
+constexpr int kPrepWarps = kWRaw + 1;
+static_assert(kPrepWarps <= 32, "qsa prep: one warp per role");
 
 __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, int hist_rows) {
     pdl_trigger();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const bool rot = w == 0 || w == 22;
+    const bool rot = w == 0 || w == kWRaw;
     // Three-axis positions (Layer::pos3): the flag is loaded before the slot search, so the two latencies overlap.
     const bool three = rot && L.pos3 != nullptr && *L.pos3_on != 0;
     Row row;
@@ -273,15 +276,15 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
     if (found && rot) {   // positions are known before the wait
         float c0, s0;
         if (three) {   // the row's own (t, h, w), or those of its group's first cell
-            const int32_t* p = L.pos3 + (size_t)r * 8 + (w == 22 ? 3 : 0);
+            const int32_t* p = L.pos3 + (size_t)r * 8 + (w == kWRaw ? 3 : 0);
             rope_lane3(p[0], p[1], p[2], lane, c0, s0);
         } else {   // the group starts at cell pos & ~3, its position is that cell's + delta (not (pos + delta) & ~3)
-            rope_lane((w == 22 ? (row.pos & ~3) : row.pos) + row.delta, lane, c0, s0);
+            rope_lane((w == kWRaw ? (row.pos & ~3) : row.pos) + row.delta, lane, c0, s0);
         }
-        s_rot[w == 22][0][lane] = c0, s_rot[w == 22][1][lane] = s0;
+        s_rot[w == kWRaw][0][lane] = c0, s_rot[w == kWRaw][1][lane] = s0;
     }
     __syncthreads();
-    const float c = s_rot[w == 22][0][lane], s = s_rot[w == 22][1][lane];
+    const float c = s_rot[w == kWRaw][0][lane], s = s_rot[w == kWRaw][1][lane];
     pdl_wait();
     if (w == 0 && L.hist && r < hist_rows) {
 #pragma unroll
@@ -289,15 +292,15 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
     }
     if (!found) return;
     const int pos = row.pos;
-    if (w < 16) {
+    if (w < kWKv) {
         if (!L.qn) return;
         float x[8];
         load_f32(L.q + (size_t)r * L.ld_q + 512 * w + 8 * lane, x);
         rms_norm(x, L.w.q_norm, lane);
         rotate(x, c, s, lane);
         store_f32(L.qn + ((size_t)r * kHeads + w) * kDim + 8 * lane, x);
-    } else if (w < 18) {
-        const int j = w - 16;
+    } else if (w < kWIdx) {
+        const int j = w - kWKv;
         float x[8], v[8];
         load_f32(L.k + (size_t)r * L.ld_k + kDim * j + 8 * lane, x);
         load_f32(L.v + (size_t)r * L.ld_v + kDim * j + 8 * lane, v);
@@ -319,9 +322,9 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
             make_uint4(pack_bf16(x[0], x[1]), pack_bf16(x[2], x[3]), pack_bf16(x[4], x[5]), pack_bf16(x[6], x[7]));
         *reinterpret_cast<uint4*>(blk + kLayerV + cell) =
             make_uint4(pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]), pack_bf16(v[4], v[5]), pack_bf16(v[6], v[7]));
-    } else if (w < 22) {
+    } else if (w < kWRaw) {
         if (!L.iq || row_dense(pos, L.budget)) return;
-        const int h = w - 18;
+        const int h = w - kWIdx;
         float x[4];
         load_f32(L.ik + (size_t)r * L.ld_ik + kIdxDim * h + 4 * lane, x);
         rms_norm(x, L.w.iq_norm, lane);
@@ -794,17 +797,34 @@ __device__ __forceinline__ void cp_wait() {
 // Byte offset of 16-byte piece c (0..31) of chunk cell s (0..63) inside the K or V half.
 __device__ __forceinline__ uint32_t swz(int s, int c) { return (uint32_t)(s * 512 + ((c ^ (s & 7)) << 4)); }
 
+// Head tiles (qsa.h kHeadTiles): the attention CTAs' y index j is a tile of up to 8 query heads of key/value head
+// kv_head(j), heads head_base(j) .. + 7; head_live(j, i): head i of the tile exists (the padding of the last tile
+// does not). Qwen4: one tile per key/value head, j itself.
+__device__ __forceinline__ int kv_head(int j) {
+    if constexpr (kHeadTiles == 1) return j;
+    else return j / kHeadTiles;
+}
+__device__ __forceinline__ int head_base(int j) {
+    if constexpr (kHeadTiles == 1) return 8 * j;
+    else return kv_head(j) * kHpk + 8 * (j % kHeadTiles);
+}
+__device__ __forceinline__ bool head_live(int j, int i) {
+    if constexpr (kHpk % 8 == 0) return true;
+    else return 8 * (j % kHeadTiles) + i < kHpk;
+}
+
 // B fragments of q for one row and key/value head j: lane (g, t) holds head g, dims 16 kk + 2t, +1 (b0) and
 // 16 kk + 8 + 2t, +1 (b1), hi and lo parts.
 struct QFrag {
     uint32_t h[16][2], l[16][2];
 };
-__device__ __forceinline__ void load_qfrag(const float* q8, int lane, QFrag& f) {
+// live false (a padded head of the last head tile): zero queries, nothing is read.
+__device__ __forceinline__ void load_qfrag(const float* q8, int lane, QFrag& f, bool live = true) {
     const float* p = q8 + (lane >> 2) * kDim + 2 * (lane & 3);
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
-        const float2 a = *reinterpret_cast<const float2*>(p + 16 * kk);
-        const float2 b = *reinterpret_cast<const float2*>(p + 16 * kk + 8);
+        const float2 a = live ? *reinterpret_cast<const float2*>(p + 16 * kk) : make_float2(0.f, 0.f);
+        const float2 b = live ? *reinterpret_cast<const float2*>(p + 16 * kk + 8) : make_float2(0.f, 0.f);
         split2(a.x, a.y, f.h[kk][0], f.l[kk][0]);
         split2(b.x, b.y, f.h[kk][1], f.l[kk][1]);
     }
@@ -1079,15 +1099,16 @@ __device__ __forceinline__ void store_part(const Layer& L, int r, int j, int z, 
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        float* po = L.part_o + (((size_t)r * kHeads + 8 * j + 2 * t + hh) * kMaxChunks + z) * kDim + 16 * mt + g;
+        if (!head_live(j, 2 * t + hh)) continue;
+        float* po = L.part_o + (((size_t)r * kHeads + head_base(j) + 2 * t + hh) * kMaxChunks + z) * kDim + 16 * mt + g;
         po[0] = o[hh];
         po[8] = o[2 + hh];
     }
 }
 __device__ __forceinline__ void store_ml(const Layer& L, int r, int j, int z, float m0, float m1, float l0, float l1,
                                          int lane) {
-    if (lane >= 4) return;
-    float* ml = L.part_ml + (((size_t)r * kHeads + 8 * j + 2 * lane) * kMaxChunks + z) * 2;
+    if (lane >= 4 || !head_live(j, 2 * lane)) return;   // heads come in live pairs (kHpk % 4 == 0)
+    float* ml = L.part_ml + (((size_t)r * kHeads + head_base(j) + 2 * lane) * kMaxChunks + z) * 2;
     ml[0] = m0, ml[1] = l0;
     ml[kMaxChunks * 2] = m1, ml[kMaxChunks * 2 + 1] = l1;
 }
@@ -1118,8 +1139,8 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
     constexpr int nthr = 32 * kRowWarps;
     Stage8<KV8 ? kChunk * 16 / nthr : 1> st;
     auto offsets = [&](int n, auto cell) {
-        if constexpr (KV8) cell_offsets8(s_off, s_eo, L, pages, j, n, cell, tid, row.anchor >= 0 ? row.pos : -1, r);
-        else cell_offsets(s_off, L, pages, j, n, cell, tid, row.anchor >= 0 ? row.pos : -1, r);
+        if constexpr (KV8) cell_offsets8(s_off, s_eo, L, pages, kv_head(j), n, cell, tid, row.anchor >= 0 ? row.pos : -1, r);
+        else cell_offsets(s_off, L, pages, kv_head(j), n, cell, tid, row.anchor >= 0 ? row.pos : -1, r);
     };
     auto load = [&](int n, int kind) {   // K (0) or V (1) of the chunk into sK: start
         if constexpr (KV8) issue_rows(st, L, s_off, s_eo, n, kind, 0, tid, nthr);
@@ -1142,7 +1163,7 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
         load(nload, 0);
         if (nr == 1) {
             QFrag f;
-            load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+            load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
             arrive();
             __syncthreads();
             float o[4][4], m0, m1, l0, l1;
@@ -1156,7 +1177,7 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
         const int rw = r + w, n = row.pos + w + 1 - c0;   // this warp's row and its cells in the chunk
         const bool on = w < nr && n > 0;
         QFrag f;
-        if (on) load_qfrag(L.qn + ((size_t)rw * kHeads + 8 * j) * kDim, lane, f);
+        if (on) load_qfrag(L.qn + ((size_t)rw * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
         arrive();
         __syncthreads();
         uint32_t pf[4][4];
@@ -1191,7 +1212,7 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
     __syncthreads();
     load(n, 0);
     QFrag f;
-    load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
     arrive();
     __syncthreads();
     float o[4][4], m0, m1, l0, l1;
@@ -2474,7 +2495,8 @@ __device__ __forceinline__ void store_rows_u(const Layer& L, int r, int j, int l
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        const int h = 8 * j + 2 * t + hh;
+        if (!head_live(j, 2 * t + hh)) continue;
+        const int h = head_base(j) + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
 #pragma unroll
@@ -2523,8 +2545,8 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
     auto offsets = [&](int z) {
         const int c0 = z * kChunk;
         if constexpr (KV8)
-            cell_offsets8(s_off[z & 1], s_eo[z & 1], L, pages, j, min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
-        else cell_offsets(s_off[z & 1], L, pages, j, min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
+            cell_offsets8(s_off[z & 1], s_eo[z & 1], L, pages, kv_head(j), min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
+        else cell_offsets(s_off[z & 1], L, pages, kv_head(j), min(kChunk, Tmax - c0), [c0](int s) { return c0 + s; }, tid);
     };
     offsets(0);
     __syncthreads();
@@ -2535,7 +2557,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
         land_rows(st, sK, 0, tid, nthr);
         issue_rows(st, L, s_off[0], s_eo[0], min(kChunk, Tmax), 1, 0, tid, nthr);
         QFrag f;
-        if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+        if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
         float acc[16][4];
 #pragma unroll
         for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2588,7 +2610,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
     load_cells(sV, L, s_off[0], min(kChunk, Tmax), 1, 1, tid, 32 * kPromptWarps);
     cp_commit();
     QFrag f;
-    if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
     float acc[16][4];
 #pragma unroll
     for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2688,7 +2710,8 @@ __device__ __forceinline__ void store_sel_u(const Layer& L, int r, int j, int w,
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        const int h = 8 * j + 2 * t + hh;
+        if (!head_live(j, 2 * t + hh)) continue;
+        const int h = head_base(j) + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
 #pragma unroll
@@ -2724,8 +2747,8 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
     auto offsets = [&](int z) {
         const int c0 = z * kChunk;
         auto cell = [&](int s) { return sel_cell(sel, c0 + s, L.budget, cg); };
-        if constexpr (KV8) cell_offsets8(s_off[z & 1], s_eo[z & 1], L, pages, j, min(kChunk, ncells - c0), cell, tid);
-        else cell_offsets(s_off[z & 1], L, pages, j, min(kChunk, ncells - c0), cell, tid);
+        if constexpr (KV8) cell_offsets8(s_off[z & 1], s_eo[z & 1], L, pages, kv_head(j), min(kChunk, ncells - c0), cell, tid);
+        else cell_offsets(s_off[z & 1], L, pages, kv_head(j), min(kChunk, ncells - c0), cell, tid);
     };
     offsets(0);
     __syncthreads();
@@ -2736,7 +2759,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
         land_khalf(st, sA, tid);
         issue_khalf(st, L, s_off[0], s_eo[0], min(kChunk, ncells), 1, tid);
         QFrag f;
-        load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+        load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
         float acc[4][4];
 #pragma unroll
         for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2818,7 +2841,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
     load_k_half(sB, L, s_off[0], min(kChunk, ncells), 1, tid);
     cp_commit();
     QFrag f;
-    load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
     float acc[4][4];
 #pragma unroll
     for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2942,12 +2965,13 @@ __device__ __forceinline__ float ex2a(float x) {   // 2^x, MUFU (ex2.approx: abo
 struct QFrag16 {
     uint32_t h[16][2];
 };
-__device__ __forceinline__ void load_qfrag16(const float* q8, int lane, QFrag16& f) {
+// live false (a padded head of the last head tile): zero queries, nothing is read.
+__device__ __forceinline__ void load_qfrag16(const float* q8, int lane, QFrag16& f, bool live = true) {
     const float* p = q8 + (lane >> 2) * kDim + 2 * (lane & 3);
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
-        const float2 a = *reinterpret_cast<const float2*>(p + 16 * kk);
-        const float2 b = *reinterpret_cast<const float2*>(p + 16 * kk + 8);
+        const float2 a = live ? *reinterpret_cast<const float2*>(p + 16 * kk) : make_float2(0.f, 0.f);
+        const float2 b = live ? *reinterpret_cast<const float2*>(p + 16 * kk + 8) : make_float2(0.f, 0.f);
         f.h[kk][0] = pack_bf16(a.x, a.y);
         f.h[kk][1] = pack_bf16(b.x, b.y);
     }
@@ -3074,7 +3098,8 @@ __device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int j, int w
     const int g = lane >> 2, t = lane & 3, d0 = 64 * w + 8 * g;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        const int h = 8 * j + 2 * t + hh;
+        if (!head_live(j, 2 * t + hh)) continue;
+        const int h = head_base(j) + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float4* gp = reinterpret_cast<const float4*>(L.q + (size_t)r * L.ld_q + 512 * h + kDim + d0);
         const float4 ga = gp[0], gb = gp[1];
@@ -3137,7 +3162,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kerne
     };
     auto put_offsets = [&](int b, int p, int page) {   // as cell_offsets8
         const long long base = (long long)page * (long long)kPageBytes8 + (long long)L.layer * (long long)kLayerBytes8;
-        const long long ci = (long long)j * kPageTokens + (p & (kPageTokens - 1));
+        const long long ci = (long long)kv_head(j) * kPageTokens + (p & (kPageTokens - 1));
         s_off[b][tid] = base + ci * (long long)kCell8;
         s_eo[b][tid] = base + (long long)kLayerKe8 + ci * kKv8Exps;
     };
@@ -3184,8 +3209,8 @@ __global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kerne
         __syncwarp();
     };
     std::conditional_t<A16, QFrag16, QFrag> f;
-    if constexpr (A16) load_qfrag16(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
-    else load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    if constexpr (A16) load_qfrag16(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
+    else load_qfrag(L.qn + ((size_t)r * kHeads + head_base(j)) * kDim, lane, f, head_live(j, lane >> 2));
     const uint32_t selA = 0x7540u + 2 * (t & 1), selB = selA + 1;
     issue(0, 0, 0, 0);
     issue(0, 1, 0, 1);
@@ -3446,7 +3471,7 @@ cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
 
 cudaError_t attend(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
-    return launch(L.kv8 ? attend_kernel<true> : attend_kernel<false>, dim3(rows_cap, kKvHeads, kMaxChunks),
+    return launch(L.kv8 ? attend_kernel<true> : attend_kernel<false>, dim3(rows_cap, kKvHeads * kHeadTiles, kMaxChunks),
                   dim3(32 * kRowWarps), kChunkBytes / 2, s, pdl, L);
 }
 
@@ -3493,7 +3518,7 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
     }
     if (e == cudaSuccess)
         e = launch(L.kv8 ? prompt_dense_kernel<true> : prompt_dense_kernel<false>,
-                   dim3((rows_cap + kPromptWarps - 1) / kPromptWarps, kKvHeads), dim3(32 * kPromptWarps), kChunkBytes, s,
+                   dim3((rows_cap + kPromptWarps - 1) / kPromptWarps, kKvHeads * kHeadTiles), dim3(32 * kPromptWarps), kChunkBytes, s,
                    pdl, L);
     if (e == cudaSuccess) e = prompt_sel(L, rows_cap, s, pdl);
     return e;
@@ -3502,10 +3527,10 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
 cudaError_t prompt_sel(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
     if (L.kv8 && L.a16)   // prompt_a16 (only prompt_sel8 has the A16 form; NIBBLER_SEL8=old does not apply)
-        return launch(prompt_sel8_kernel<true>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+        return launch(prompt_sel8_kernel<true>, dim3(rows_cap, kKvHeads * kHeadTiles), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
     if (L.kv8 && !sel8_old())
-        return launch(prompt_sel8_kernel<false>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
-    return launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kKvHeads),
+        return launch(prompt_sel8_kernel<false>, dim3(rows_cap, kKvHeads * kHeadTiles), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+    return launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kKvHeads * kHeadTiles),
                   dim3(32 * kSplitWarps), kChunkBytes / 2, s, pdl, L);
 }
 

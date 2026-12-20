@@ -25,7 +25,12 @@ inline constexpr int kIk = kIdxHeads * kIdxDim + kIdxDim;   // index_qk_proj row
 inline constexpr int kGroup = 4;          // tokens per index group
 inline constexpr int kBudget = 512;       // groups a row selects once it sees more than 512 complete groups
 inline constexpr int kOut = kHeads * kDim;      // gated attention output u, the input of o_proj (4096)
-static_assert(kHeads / kKvHeads == 8, "qsa: one n8 mma tile per KV head");
+// Query heads per key/value head (Qwen4 8, Flash-Next 12). The attention kernels put 8 heads in the n8 columns of
+// their mma tiles: a key/value head with more heads runs as kHeadTiles tiles of 8 (the last one padded with zero
+// queries whose results are dropped), each tile on its own CTA. Every head's arithmetic is the same either way.
+inline constexpr int kHpk = kHeads / kKvHeads;
+inline constexpr int kHeadTiles = (kHpk + 7) / 8;
+static_assert(kHeads % kKvHeads == 0 && kHpk % 4 == 0, "qsa: query heads per key/value head, store pairs of heads");
 
 // Softmax plan (A3): a row's cells (ascending positions: every cell 0..T-1 while T <= 4 * budget + 3, else its
 // selected groups in ascending order, then the open group's 0..3 cells) are cut into chunks of kChunk cells, merged
