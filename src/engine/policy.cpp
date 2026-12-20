@@ -1,8 +1,11 @@
 // policy.cpp - round cost, DFlash 2 draft calibration and the E/T rule of design A13 (see policy.h).
 #include "src/engine/policy.h"
 
+#include "src/model/geometry.h"
+
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace fp4::engine {
 namespace {
@@ -16,14 +19,19 @@ struct Point {
     int rows;
     double ms;
 };
-constexpr Point kRound[] = {{1, 20.4},  {2, 22.3},  {3, 23.4},  {4, 24.0},  {5, 24.6},  {6, 25.9},
-                           {7, 26.8},  {8, 27.9},  {12, 30.5}, {16, 32.4}, {24, 40.9}, {32, 41.3}};
+constexpr Point kRoundQwen4[] = {{1, 20.4},  {2, 22.3},  {3, 23.4},  {4, 24.0},  {5, 24.6},  {6, 25.9},
+                                {7, 26.8},  {8, 27.9},  {12, 30.5}, {16, 32.4}, {24, 40.9}, {32, 41.3}};
+// Flash-Next (forward_tests speed 7, 2026-12-20, stage 2 gdn + attn_q/k/o + moe_y): a row costs about 3 ms, 2.5x
+// Qwen4's (512 experts top-10: each row brings about 4 new experts per layer, 2.8 MB each, into the round).
+constexpr Point kRoundFlashNext[] = {{1, 48.8},  {2, 52.6},  {3, 55.7},  {4, 59.4},  {5, 63.0},   {6, 65.8},
+                                    {7, 67.2},  {8, 69.9},  {12, 80.2}, {16, 89.2}, {24, 103.6}, {32, 112.9}};
+constexpr const Point (&kRound)[12] = std::is_same_v<geom::G, geom::FlashNext> ? kRoundFlashNext : kRoundQwen4;
 constexpr double kDrafterMs = 2.0;
 // Wide copy rounds: ms over the 32-row round of a 64- / 128-row bucket (RoundCost::ms; README "Wide copy rounds":
 // server rounds of the benchmark's edits and rewrites, 2026-12-17, with the head's screen once for all rows and the
 // K8 tiles from 33 rows: 32 rows 36 ms, 128 rows 76 ms, medians; 64 rows from Core::profile, 46.6 against 30.4 ms).
 // Each request learns its own offset from its first wide round on.
-constexpr double kWideExtra[2] = {19.0, 40.0};
+constexpr double kWideExtra[2] = {19.0 * (kRound[11].ms / 41.3), 40.0 * (kRound[11].ms / 41.3)};   // Qwen4's, scaled
 int wide_bucket(int rows) { return rows <= 64 ? 0 : 1; }
 constexpr double kOffsetWeight = 0.15;      // EWMA weight of a new round's offset
 

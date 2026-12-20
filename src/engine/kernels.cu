@@ -95,6 +95,35 @@ __global__ void __launch_bounds__(kH / 8) tap_rows_kernel(const float* src, T* d
     }
 }
 
+// The mean of a row's 4 streams (R [row][4][kH] f32, stream-major): the Flash-Next drafter's tap (the hidden state
+// after a layer, averaged over the hyper-connection streams). ((s0 + s1) + (s2 + s3)) / 4.
+template <class T>
+__global__ void __launch_bounds__(kH / 8) tap_mean_kernel(const float* src, T* dst, int ldd, const int32_t* nrows,
+                                                       int ncap, const int32_t* row_off, int dst_rows) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= (nrows ? min(ncap, *nrows) : ncap)) return;
+    const int d = r + (row_off ? *row_off : 0);
+    if (d < 0 || d >= dst_rows) return;
+    const float* row = src + static_cast<size_t>(r) * 4 * kH + 8 * threadIdx.x;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v[j] = __fmul_rn(__fadd_rn(__fadd_rn(row[j], row[kH + j]), __fadd_rn(row[2 * kH + j], row[3 * kH + j])), 0.25f);
+    if constexpr (sizeof(T) == 4) {
+        float* o = dst + static_cast<size_t>(d) * ldd + 8 * threadIdx.x;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = v[j];
+    } else {
+        auto h2 = [](float lo, float hi) {
+            return uint32_t(__half_as_ushort(__float2half_rn(lo))) | uint32_t(__half_as_ushort(__float2half_rn(hi))) << 16;
+        };
+        *(reinterpret_cast<uint4*>(dst + static_cast<size_t>(d) * ldd) + threadIdx.x) =
+            make_uint4(h2(v[0], v[1]), h2(v[2], v[3]), h2(v[4], v[5]), h2(v[6], v[7]));
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ accept
 
 // The distribution of one row: sampler.cpp choose_token step by step (penalties over the row's own history,
@@ -437,6 +466,18 @@ cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nr
                      int dst_rows, cudaStream_t s) {
     if (ncap < 1 || ldd % 8) return cudaErrorInvalidValue;
     return gpu::launch_pdl(tap_rows_kernel<uint16_t>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off,
+                           dst_rows);
+}
+
+cudaError_t tap_mean(const float* src, float* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
+                     int dst_rows, cudaStream_t s) {
+    if (ncap < 1 || ldd % 4) return cudaErrorInvalidValue;
+    return gpu::launch_pdl(tap_mean_kernel<float>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off, dst_rows);
+}
+cudaError_t tap_mean(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
+                     int dst_rows, cudaStream_t s) {
+    if (ncap < 1 || ldd % 8) return cudaErrorInvalidValue;
+    return gpu::launch_pdl(tap_mean_kernel<uint16_t>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off,
                            dst_rows);
 }
 

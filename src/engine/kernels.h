@@ -46,6 +46,12 @@ cudaError_t tap_rows(const float* src, float* dst, int ldd, const int32_t* nrows
 // The same rounded to f16 (RN; the NVFP4 drafter's fc rounds its f32 input so, kern::draft_commit's f16 form).
 cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s);
+// The Flash-Next drafter's taps: the same with the mean of a row's 4 streams (src [rows][4][kH] f32, the streams after
+// a layer) in place of the row itself.
+cudaError_t tap_mean(const float* src, float* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
+                     int dst_rows, cudaStream_t s);
+cudaError_t tap_mean(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
+                     int dst_rows, cudaStream_t s);
 
 // A conversation snapshot inside a prompt chunk (README "Snapshot inside the chunk"): the TAIL a read that ended at
 // p = *pos0 + *snap would leave. dst[layer][e] = the chunk's raw index key of position q = 4 floor(p / 4) + e

@@ -407,7 +407,8 @@ int run_speed(std::vector<std::string> args) {
         std::printf("ERROR: cannot read the golden files\n");
         return 1;
     }
-    auto core = open_window_core(1, 4096, 0.5, false);   // speed: the head as in serving (screened rows)
+    auto core = open_window_core(1, 4096, 2.0, false);   // speed: the head as in serving (screened rows); 2 GiB: the
+                                                         // expert re-layout scratch of the larger models
     if (!core) return 1;
     std::string err;
     std::vector<int32_t> seq(copy.prompt);

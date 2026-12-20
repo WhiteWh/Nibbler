@@ -7,6 +7,7 @@
 #include "src/kern/head/head.h"
 #include "src/kern/head/head2.h"
 #include "src/kern/prod/prod.h"
+#include "src/model/geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -15,9 +16,16 @@
 
 namespace fp4::kern {
 
-inline constexpr int kDraftHidden = 2048, kDraftLayers = 5, kDraftBlock = 8, kDraftDrafts = 7;
-inline constexpr int kDraftHeads = 16, kDraftKvHeads = 2, kDraftHeadDim = 128, kDraftFF = 6144;
-inline constexpr int kDraftTapWidth = 5 * 2048;          // a row's taps: [5][2048] f32, tap k at k * 2048
+inline constexpr int kDraftHidden = geom::DG::hidden, kDraftLayers = 5, kDraftBlock = 8, kDraftDrafts = 7;
+inline constexpr int kDraftHeads = geom::DG::heads, kDraftKvHeads = geom::DG::kv_heads, kDraftHeadDim = 128;
+inline constexpr int kDraftFF = geom::DG::ff;
+inline constexpr int kDraftQ = kDraftHeads * kDraftHeadDim;      // q width: the attention's output (2048 for Qwen4)
+inline constexpr int kDraftKv = kDraftKvHeads * kDraftHeadDim;   // k (or v) width (256 for Qwen4)
+inline constexpr int kDraftGroup = kDraftHeads / kDraftKvHeads;  // query heads per kv head (8 for Qwen4)
+inline constexpr int kDraftConv = kDraftHidden / 4;              // kernel projection rows: [2 sides][2 taps][hidden / 16]
+inline constexpr int kDraftTapWidth = 5 * kDraftHidden;          // a row's taps: [5][hidden] f32, tap k at k * hidden
+static_assert(kDraftHidden % 256 == 0 && kDraftFF % 256 == 0 && kDraftQ % 256 == 0);
+static_assert(kDraftHeads % kDraftKvHeads == 0 && kDraftGroup % 2 == 0 && kDraftGroup <= 8 && kDraftHeads <= 32);
 inline constexpr int kDraftRank = 256, kDraftCand = 16;
 inline constexpr int kDraftWindow = 2048;                // a row at P reads keys at P - 2047 .. P
 inline constexpr int kDraftRingCells = 2064;             // >= 2047 + 16 (spec 08 6.4, design A11)
@@ -26,7 +34,9 @@ inline constexpr int kDraftMaxSlots = 16;                // slots per pass (8 ro
                                                          // run as prod_rows tiles, one weight read for all rows)
 inline constexpr int kDraftScratchSlots = 4;             // default scratch capacity (draft_scratch_bytes)
 inline constexpr int kDraftMaxCommit = 32;               // rows per commit call
-inline constexpr int kDraftTapLayers[5] = {20, 24, 28, 32, 36};   // target layers whose attention read is a tap
+inline constexpr int kDraftTapLayers[5] = {geom::DG::taps[0], geom::DG::taps[1], geom::DG::taps[2], geom::DG::taps[3],
+                                          geom::DG::taps[4]};   // target layers whose rows are taps (geometry.h)
+inline constexpr bool kDraftTapAfter = geom::DG::tap_after;
 
 // One drafter layer as stored in the drafter's model.safetensors (BF16, row-major [out][in]).
 struct DraftLayerWeights {

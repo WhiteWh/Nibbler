@@ -74,6 +74,10 @@ constexpr int kRingRows = 48;                                  // PLE ring rows 
 constexpr int kPleRingRows = 1024 + 9;                          // the PLE prompt ring: 1,024-row sub-chunks (33.8 MB)
 constexpr size_t kExpertBytes = kern::kMoeGuCodeBytes + kern::kMoeGuScaleBytes + kern::kMoeDnCodeBytes +
                                 kern::kMoeDnScaleBytes;        // one routed expert: codes + scales of gate, up, down (1,769,472)
+// The layer whose attention read takes drafter tap k: the tap layer itself (Qwen4: its read's `mixed`), or the next one
+// (Flash-Next: the streams after the tap layer, folded at the next read).
+constexpr int tap_at(int k) { return kern::kDraftTapLayers[k] + (kern::kDraftTapAfter ? 1 : 0); }
+static_assert(tap_at(4) < geom::G::layers);
 constexpr int kTapLd = kern::kDraftTapWidth;                   // a row of taps: [5][2048] f32
 constexpr int kMaxChunk = kChunkBuckets[kChunkBucketCount - 1];
 // A snapshot point at most this far before a read's end is taken inside the chunk that covers it (README "Snapshot
@@ -838,6 +842,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     const bool snap_auto = opt.snapshots < 0;
     if (snap_auto) opt.snapshots = kSnapAuto;   // more below if the KV pool grows and the RAM has room
     stage2g = (opt.stage2 < 0 ? stage2_from_env() : static_cast<unsigned>(opt.stage2)) & (kStageAvailable | kStageDenseA8 | kStageDenseW4);
+    if constexpr (!hc::kTuned) stage2g &= serve_stage2();   // other geometries: only the forms built for them
     a8 = (stage2g & kStageDenseA8) != 0;
     w4 = (stage2g & kStageDenseW4) != 0;
     // NIBBLER_HEAD_APPROX=C (src/kern/head README "Approximate head"): the stage-2 head screens with an NVFP4 copy of the
@@ -2068,7 +2073,7 @@ Result<void> Core::Impl::describe_layers() {
     GET(phead, "lm_head.weight", 1ull * kVocab * kH * 2);
     lm_head = phead;
     fam_bytes[5] = (double)kVocab * kH * 2;
-    fam_bytes[6] = drafter ? 2048.0 * 10240 * 2 + 5.0 * 2 * 256 * 2048 * 2 : 0;   // ring commit: fc, k, v
+    fam_bytes[6] = drafter ? double(kH) * kern::kDraftTapWidth * 2 + 5.0 * 2 * kern::kDraftKv * kH * 2 : 0;   // ring commit: fc, k, v
     GET(pemb, "model.language_model.embed_tokens.weight", 1ull * kVocab * kH * 2);
     embed = u16(pemb);
 #undef GET
@@ -3044,8 +3049,11 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             FP4_TRY(tap({Wv, taps.w_attn + 4 * l, 4}, l == 0 ? TapPiece{R, taps.stream0, kW} : TapPiece{}));
         }
         if (cut_taps && l == cut_tap) FP4_CUDA(tap_rows(X, cut_taps, kH, nlive, rows, nullptr, rows, s));
-        if (with_drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k]) {   // DFlash 2 tap k: `mixed` of this read
-            if (dmodel.nvfp4) FP4_CUDA(tap_rows(X, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+        if (with_drafter && tap_k < 5 && l == tap_at(tap_k)) {   // DFlash 2 tap k: `mixed` of this read (or the streams)
+            if constexpr (kern::kDraftTapAfter) {
+                if (dmodel.nvfp4) FP4_CUDA(tap_mean(R, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+                else FP4_CUDA(tap_mean(R, dtaps + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+            } else if (dmodel.nvfp4) FP4_CUDA(tap_rows(X, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
             else FP4_CUDA(tap_rows(X, dtaps + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
             count(6, 1);
             ++tap_k;
@@ -3342,7 +3350,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         return gpu::check(hess_accum(x ? x : cx16, K, K, nlive, rows, hess[i].H, hess_n + i, s), "hess_accum");
     };
     int tap_k = 0;
-    while (tap_k < 5 && kern::kDraftTapLayers[tap_k] < l0) ++tap_k;
+    while (tap_k < 5 && tap_at(tap_k) < l0) ++tap_k;
     auto nvfp4 = [&](const kern::ProdMatrix& m, const kern::K8Matrix& m8) {
         return m.fmt == kern::WFmt::nvfp4 && !(pk8 && m8.w);
     };
@@ -3355,7 +3363,8 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // NIBBLER_W4_HESS collects (hacc reads u, xb and hs).
     const bool tail_dead = dead_tail && !score && l1 == kLayers && hess.empty();
     for (int l = l0; l < l1; ++l) {
-        const bool tap = drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k];
+        const bool tap = drafter && tap_k < 5 && l == tap_at(tap_k) && !kern::kDraftTapAfter;
+        const bool tap_mean_here = drafter && tap_k < 5 && l == tap_at(tap_k) && kern::kDraftTapAfter;
         // dense_w4: the NVFP4 in-projections read f16 rows: a GDN layer's only product is in_proj (f16 into cx16, no
         // bf16 rows); an attention layer's q / k (NVFP4) read f16 rows in the MoE scratch's xh (free until the MLP
         // read), its v / index key (BF16 or K8) the bf16 rows in cx16
@@ -3368,6 +3377,14 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, tap,
                         xb, xh));
         FP4_TRY(hacc(l, 0, kH));
+        if (tap_mean_here) {   // Flash-Next: the streams after layer l - 1 (folded by this read into cR)
+            if (dmodel.nvfp4)
+                FP4_CUDA(tap_mean(cR, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,
+                                  &cctl_gpu->tap_off, kRingTapRows, s));
+            else
+                FP4_CUDA(tap_mean(cR, taps_ring + tap_k * kH, kTapLd, nlive, rows, &cctl_gpu->tap_off, kRingTapRows, s));
+            ++tap_k;
+        }
         if (tap) {
             if (dmodel.nvfp4)
                 FP4_CUDA(tap_rows(cX, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,

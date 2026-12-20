@@ -50,14 +50,33 @@ struct FlashNext {
     static constexpr int lin_dim = 128;
     static constexpr int max_positions = 262144;
     static constexpr int ngram_shard_rows = 2500012;
-    static constexpr bool has_dflash = false;
+    static constexpr bool has_dflash = true;            // incoai/Qwen3.8-Flash-Next-DFlash2
+};
+
+// The DFlash 2 drafter of each model (its config.json). taps: the target layers whose rows feed the drafter's fc;
+// tap_after: the mean of the four streams after the layer (Flash-Next's drafter), else the layer's attention read (the
+// hyper-connection's mixed row, Qwen4's).
+struct DraftQwen4 {
+    static constexpr int hidden = 2048, heads = 16, kv_heads = 2, ff = 6144;
+    static constexpr double rope_theta = 1e7;
+    static constexpr int taps[5] = {20, 24, 28, 32, 36};
+    static constexpr bool tap_after = false;
+};
+struct DraftFlashNext {   // incoai/Qwen3.8-Flash-Next-DFlash2
+    static constexpr int hidden = 2560, heads = 32, kv_heads = 8, ff = 7680;
+    static constexpr double rope_theta = 1e4;
+    static constexpr int taps[5] = {5, 15, 25, 35, 45};
+    static constexpr bool tap_after = true;
 };
 
 #if defined(NIBBLER_MODEL_FLASH_NEXT)
 using G = FlashNext;
+using DG = DraftFlashNext;
 #else
 using G = Qwen4;
+using DG = DraftQwen4;
 #endif
+static_assert(DG::hidden == G::hidden, "the drafter reads the target's embedding and head");
 
 static_assert(G::gdn_layers + G::qsa_layers == G::layers);
 static_assert(G::layers % 4 == 0, "full_attention_interval 4: every 4th layer is QSA");
