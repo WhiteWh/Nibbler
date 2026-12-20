@@ -14,7 +14,7 @@ nibbler-hub registry.json
 ```json
 {
   "listen": "127.0.0.1", "port": 8018, "default": "qwen4-35b-a3b",
-  "preload": true, "start_timeout_s": 600, "stop_timeout_s": 30, "idle_unload_s": 0,
+  "preload": true, "unknown_model": "current", "start_timeout_s": 600, "stop_timeout_s": 30, "idle_unload_s": 0,
   "models": [
     {"id": "qwen4-35b-a3b", "aliases": ["qwen4"], "port": 18101, "log": "/var/log/nibbler/qwen4.log",
      "exe": "/opt/nibbler/bin/nibbler",
@@ -42,7 +42,8 @@ nibbler-hub registry.json
 | `POST /hub/load` `{"model": "id"}` | switch now and wait until it is ready |
 | `POST /hub/unload` | stop the running model |
 
-A name the registry does not hold is answered 404 `model_not_found`.
+A name the registry does not hold goes to the running model (else the default), as `nibbler` serves any name;
+with `"unknown_model": "reject"` it is answered 404 `model_not_found` instead. `/hub/load` always refuses one.
 
 ## Switching
 

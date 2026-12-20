@@ -73,6 +73,7 @@ struct Registry {
     int start_timeout_s = 600;
     int stop_timeout_s = 30;
     int idle_unload_s = 0;   // > 0: a model nobody asked for this long is stopped
+    bool reject_unknown = false;   // a name not in the registry: 404 (true) or the running model, as nibbler does
     std::vector<Model> models;
 
     const Model* find(std::string_view name) const {
@@ -106,6 +107,10 @@ bool load_registry(const char* path, Registry& r, std::string& err) {
     if (const auto* p = root.find("preload"); p && p->is_bool()) r.preload = p->as_bool();
     if (const auto* p = root.find("start_timeout_s"); p && p->is_int64()) r.start_timeout_s = static_cast<int>(p->as_int64());
     if (const auto* p = root.find("stop_timeout_s"); p && p->is_int64()) r.stop_timeout_s = static_cast<int>(p->as_int64());
+    if (const auto* p = root.find("unknown_model"); p && p->is_string()) {
+        if (p->as_string() == "reject") r.reject_unknown = true;
+        else if (p->as_string() != "current") return err = std::string(path) + ": \"unknown_model\" is \"current\" or \"reject\"", false;
+    }
     if (const auto* p = root.find("idle_unload_s"); p && p->is_int64()) r.idle_unload_s = static_cast<int>(p->as_int64());
     const json::Value* ms = root.find("models");
     if (!ms || !ms->is_array() || ms->size() == 0) return err = std::string(path) + ": \"models\" must be a non-empty array", false;
@@ -655,10 +660,9 @@ int main(int argc, char** argv) {
     auto pass = [&](net::Request& req, net::Response& res) {
         const std::string name = named_model(req);
         const Model* m = nullptr;
-        if (!name.empty()) {
-            m = reg.find(name);
-            if (!m) return send_json(res, 404, model_not_found(reg, name));
-        } else {
+        if (!name.empty()) m = reg.find(name);
+        if (!name.empty() && !m && reg.reject_unknown) return send_json(res, 404, model_not_found(reg, name));
+        if (!m) {
             const auto s = hub.status();
             m = s.cur ? s.cur : reg.find(reg.default_id);
         }
