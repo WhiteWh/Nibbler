@@ -364,6 +364,8 @@ struct DebugResult {
     std::vector<float> weights;     // [40][8]
     std::vector<float> inject;      // [40][2][4]: attention read, MLP read
     std::vector<float> h;           // [2048] final mixer output
+    std::vector<float> mlp_R;       // [40][8192]: the streams before the MLP write (after the attention write)
+    std::vector<float> mlp_y;       // [40][2048]: the MLP block's output
 };
 
 // GPU time of one pass and of each kernel family alone (graphs of only that family's launches, same buffers).

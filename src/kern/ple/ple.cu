@@ -54,6 +54,33 @@ __device__ __forceinline__ const uint8_t* row_addr(const Gather& a, uint64_t g) 
 #endif
 }
 
+// 16 bytes at p (16-byte aligned for Qwen4's table; a checkpoint's shard can start at any even offset, so the
+// sharded form loads the two aligned pieces around p and shifts).
+__device__ __forceinline__ uint4 load_piece(const uint8_t* p) {
+#if defined(NIBBLER_MODEL_FLASH_NEXT)
+    const uint32_t m = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) & 15);
+    if (m == 0) return *reinterpret_cast<const uint4*>(p);
+    const uint4* b = reinterpret_cast<const uint4*>(p - m);
+    const uint4 x = b[0], y = b[1];
+    const uint32_t w[8] = {x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w};
+    const uint32_t q = m >> 2, sh = (m & 3) * 8;
+    uint32_t o[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t lo = 0, hi = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {   // w[q + i], w[q + i + 1] without local memory
+            if (k == static_cast<int>(q) + i) lo = w[k];
+            if (k == static_cast<int>(q) + i + 1) hi = w[k];
+        }
+        o[i] = __funnelshift_r(lo, hi, sh);
+    }
+    return make_uint4(o[0], o[1], o[2], o[3]);
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
 __device__ __forceinline__ void store_part(uint16_t* e, int32_t* gout, const float* lut, const int j, const int h,
                                            const int part, const uint64_t g, const uint4 v) {
     const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
@@ -79,7 +106,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, 
     if (j >= W) return;
     const int h = tid / kParts, part = tid % kParts;
     const uint64_t g = table_row(a.c, a.c.P[h], a.c.O[h], a.rows[j], h);
-    store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(row_addr(a, g) + 16 * part));
+    store_part(a.e, a.g, lut, j, h, part, g, load_piece(row_addr(a, g) + 16 * part));
 }
 
 // Persistent form (gather_grid): a few CTAs walk the rows in groups of kGridRows, every thread with kGridRows table
@@ -103,7 +130,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
             g[k] = 0, v[k] = make_uint4(0u, 0u, 0u, 0u);
             if (j0 + k < W) {
                 g[k] = table_row(a.c, P, O, a.rows[j0 + k], h);
-                v[k] = *reinterpret_cast<const uint4*>(row_addr(a, g[k]) + 16 * part);
+                v[k] = load_piece(row_addr(a, g[k]) + 16 * part);
             }
         }
 #pragma unroll

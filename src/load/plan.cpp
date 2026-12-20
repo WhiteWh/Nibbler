@@ -146,9 +146,13 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     for (size_t i = 0; i < p.main.tensors().size(); ++i) {
         const model::TensorInfo& t = p.main.tensors()[i];
         Placed& pl = p.main_placed[i];
-        if (t.offset % 4 || t.bytes % 4) return fail("tensor {} is not 4-byte aligned in its file", t.name);
         const std::string_view n = t.name;
         if (n.starts_with("model.visual.") || n.starts_with("mtp.")) continue;
+        // ngram_mmap: the table's scale (BF16 in some checkpoints, 2 bytes) is read from the mapped file, not placed
+        if (options.ngram_mmap && n == std::format("model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.weight_scale", c.ple_layer))
+            continue;
+        const bool mapped_shard = options.ngram_mmap && n.find(".ngram_embedding.shard_") != std::string_view::npos;
+        if (!mapped_shard && (t.offset % 4 || t.bytes % 4)) return fail("tensor {} is not 4-byte aligned in its file", t.name);
         int layer, expert, proj, kind;
         if (n == "model.language_model.embed_tokens.weight") {
             if (!is_shape(t, model::DType::bf16, {c.vocab, H})) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());

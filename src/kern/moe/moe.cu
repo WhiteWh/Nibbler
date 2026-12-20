@@ -215,7 +215,7 @@ struct SharedDnP : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
+    __device__ int items() const { return kMoeDnTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ TileRef tile(int i) const { return tile_bf16(w, kMoeHidden, kMoeInner, i); }
     __device__ const uint16_t* xrow(int, int c) const { return c < n ? hs + c * kMoeInner : nullptr; }
@@ -248,7 +248,7 @@ struct SharedGu8P : Rows, XHalf {
         Rows::ready();
         write(x, ldx, n);
     }
-    __device__ int items() const { return 64; }
+    __device__ int items() const { return kMoeGuTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeHidden / 64) * 1024; }
     __device__ const float* xrow(int, int c) const { return c < n ? x + static_cast<size_t>(c) * ldx : nullptr; }
@@ -268,7 +268,7 @@ struct SharedDn8P : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
+    __device__ int items() const { return kMoeDnTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeInner / 64) * 1024; }
     __device__ const uint16_t* xrow(int, int c) const { return c < n ? hs + c * kMoeInner : nullptr; }
@@ -296,7 +296,7 @@ struct SharedGu4P : Rows, XHalf {
         Rows::ready();
         write(x, ldx, n);
     }
-    __device__ int items() const { return 64; }
+    __device__ int items() const { return kMoeGuTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ TileRef tile(int i) const { return tile_nvfp4(w, s, kMoeHidden, i); }
     __device__ const float* xrow(int, int c) const { return c < n ? x + static_cast<size_t>(c) * ldx : nullptr; }
@@ -317,7 +317,7 @@ struct SharedDn4P : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
+    __device__ int items() const { return kMoeDnTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ TileRef tile(int i) const { return tile_nvfp4(w, s, kMoeInner, i); }
     __device__ const uint16_t* xrow(int, int c) const { return c < n ? hs + c * kMoeInner : nullptr; }
@@ -345,7 +345,7 @@ struct SharedGu8A8P : Rows, XHalf {
         Rows::ready();
         write(x, ldx, n);
     }
-    __device__ int items() const { return 64; }
+    __device__ int items() const { return kMoeGuTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeHidden / 64) * 1024; }
     __device__ const int8_t* xrow(int, int c) const { return c < n ? q + static_cast<size_t>(c) * kMoeHidden : nullptr; }
@@ -366,7 +366,7 @@ struct SharedDn8A8P : Rows {
     int yf;
     float* out;
     int ldo;
-    __device__ int items() const { return 128; }
+    __device__ int items() const { return kMoeDnTiles; }
     __device__ int ncols(int) const { return n; }
     __device__ const uint8_t* tile(int i) const { return w + static_cast<size_t>(i) * (kMoeInner / 64) * 1024; }
     __device__ const int8_t* xrow(int, int c) const { return c < n ? q + c * kMoeInner : nullptr; }
@@ -706,6 +706,25 @@ cudaError_t start(const RouterP& pr, const SP& ps, int cr, int cs, int ncap, con
 // value has the bits of the decode product; routing, h, y and the combine use the same device functions as above.
 
 using tilecore::Job;
+// The decode K-plans (prod.cu prod_chains) at compile time: the tiles below sum in the same chains, so a prompt row
+// has the bits of decode. Qwen4: router 8, shared gate+up 8, shared down 4, routed gate+up 4, routed down 2.
+constexpr int plan_chains(bool nvfp4, int M, int K, int per_call) {
+    const int steps = K / 64, min_steps = nvfp4 ? 4 : 2;
+    int maxc = 1;
+    while (maxc < 8 && steps % (2 * maxc) == 0 && steps / (2 * maxc) >= min_steps && (!nvfp4 || (steps / (2 * maxc)) % 4 == 0))
+        maxc *= 2;
+    const long long tiles = static_cast<long long>((M + 15) / 16) * per_call;
+    int c = 1;
+    while (c < maxc && tiles * c < 2048) c *= 2;
+    return c;
+}
+constexpr int kPlRouter = plan_chains(false, kMoeExperts + 1, kMoeHidden, 1);
+constexpr int kPlShGu = plan_chains(false, 2 * kMoeInner, kMoeHidden, 1);
+constexpr int kPlShDn = plan_chains(false, kMoeHidden, kMoeInner, 1);
+constexpr int kPlGu = plan_chains(true, 2 * kMoeInner, kMoeHidden, kMoeTopK);
+constexpr int kPlDn = plan_chains(true, kMoeHidden, kMoeKdn, kMoeTopK);
+static_assert(kMoeA8Ready == (kPlRouter == 8 && kPlShGu == 8 && kPlShDn == 4 && kPlGu == 4 && kPlDn == 2) || !kMoeA8Ready,
+              "Qwen4's K-plans");
 constexpr int kTileBN = 128;   // activation columns per dense tile job (2 x 4 warps of 32 x 32: 64 x 128)
 template <int FMT, int C>
 using TileCfg = tilecore::Cfg<FMT, C, 2, 4, 2, 4, 4>;
@@ -716,7 +735,7 @@ using TileCfg = tilecore::Cfg<FMT, C, 2, 4, 2, 4, 4>;
 // separate kernels 6.81 ms per layer, fused 6.57; fused 128 x 64 tiles (1 CTA per SM) 6.96, separate 7.39.
 // 2 K steps per barrier (U = 2; every chain has 8 or 4 steps): ncu 8.72 M cycles at n = 4,096 against 8.9 with one
 // step per barrier (5 stages: 8.8-8.9 either way).
-using ExpCfg = tilecore::Cfg<kNVFP4, 4, 8, 1, 1, 4, 4, 2, 2, 2>;
+using ExpCfg = tilecore::Cfg<kNVFP4, kPlGu, 8, 1, 1, 4, 4, 2, kPlDn, 2>;
 constexpr int kExpBN = ExpCfg::BN;
 constexpr int kSMs = 48;
 
@@ -778,8 +797,8 @@ struct SharedGuT : DenseJobs {
     uint16_t* hs;
     const uint8_t* s = nullptr;   // NVFP4
     float scale2 = 1.f;
-    __device__ bool m16_valid(const Job&, int m16) const { return m16 < 64; }
-    __device__ TileRef tile(const Job&, int m16) const { return shared_tile<FMT>(w, s, 1024, kMoeHidden, m16); }
+    __device__ bool m16_valid(const Job&, int m16) const { return m16 < kMoeGuTiles; }
+    __device__ TileRef tile(const Job&, int m16) const { return shared_tile<FMT>(w, s, 2 * kMoeInner, kMoeHidden, m16); }
     __device__ const uint16_t* xrow(const Job&, int c) const { return c < n ? xb + static_cast<size_t>(c) * ldx : nullptr; }
     __device__ void store(const Job&, int m16, int c, int r, float gv, float uv) const {
         if (c >= n) return;
@@ -805,7 +824,7 @@ struct SharedDnT : DenseJobs {
     int ldo;
     const uint8_t* s = nullptr;   // NVFP4
     float scale2 = 1.f;
-    __device__ bool m16_valid(const Job&, int m16) const { return m16 < 128; }
+    __device__ bool m16_valid(const Job&, int m16) const { return m16 < kMoeDnTiles; }
     __device__ TileRef tile(const Job&, int m16) const { return shared_tile<FMT>(w, s, kMoeHidden, kMoeInner, m16); }
     __device__ const uint16_t* xrow(const Job&, int c) const { return c < n ? hs + static_cast<size_t>(c) * kMoeInner : nullptr; }
     __device__ void store(const Job&, int m16, int c, int r, float a, float b) const {
@@ -825,8 +844,8 @@ struct SharedGuA8 : DenseJobs {
     const int8_t* q;
     const float* xs;
     uint16_t* hs;
-    __device__ bool m16_valid(const Job&, int m16) const { return m16 < 64; }
-    __device__ TileRef tile(const Job&, int m16) const { return shared_tile<kInt8>(w, nullptr, 1024, kMoeHidden, m16); }
+    __device__ bool m16_valid(const Job&, int m16) const { return m16 < kMoeGuTiles; }
+    __device__ TileRef tile(const Job&, int m16) const { return shared_tile<kInt8>(w, nullptr, 2 * kMoeInner, kMoeHidden, m16); }
     __device__ const uint16_t* xrow(const Job&, int c) const {
         return c < n ? reinterpret_cast<const uint16_t*>(q + static_cast<size_t>(c) * kMoeHidden) : nullptr;
     }
@@ -848,7 +867,7 @@ struct SharedDnA8 : DenseJobs {
     int yf;
     float* out;
     int ldo;
-    __device__ bool m16_valid(const Job&, int m16) const { return m16 < 128; }
+    __device__ bool m16_valid(const Job&, int m16) const { return m16 < kMoeDnTiles; }
     __device__ TileRef tile(const Job&, int m16) const { return shared_tile<kInt8>(w, nullptr, kMoeHidden, kMoeInner, m16); }
     __device__ const uint16_t* xrow(const Job&, int c) const {
         return c < n ? reinterpret_cast<const uint16_t*>(q + static_cast<size_t>(c) * kMoeInner) : nullptr;
@@ -1092,7 +1111,7 @@ size_t align256(size_t v) { return (v + 255) & ~static_cast<size_t>(255); }
 // The NVFP4 shared expert (dense_w4) with the K-plans its stages are built for: gate+up 8, down 2.
 bool shared4_ok(const MoeLayer& L) {
     if (!L.sh_gu4.w) return true;
-    return !L.sh_gu8.w && L.sh_gu4.fmt == WFmt::nvfp4 && L.sh_gu4.s && L.sh_gu4.M == 1024 && L.sh_gu4.K == kMoeHidden &&
+    return !L.sh_gu8.w && L.sh_gu4.fmt == WFmt::nvfp4 && L.sh_gu4.s && L.sh_gu4.M == 2 * kMoeInner && L.sh_gu4.K == kMoeHidden &&
            L.sh_gu4.chains == 8 && L.sh_dn4.w && L.sh_dn4.s && L.sh_dn4.fmt == WFmt::nvfp4 && L.sh_dn4.M == kMoeHidden &&
            L.sh_dn4.K == kMoeInner && L.sh_dn4.chains == 2;
 }
@@ -1101,7 +1120,7 @@ bool shared8_ok(const MoeLayer& L) {
     if (!shared4_ok(L)) return false;
     if (!L.sh_gu8.w) return true;
     const MoePlans pl = moe_plans();
-    return L.sh_gu8.scale && L.sh_dn8.w && L.sh_dn8.scale && L.sh_gu8.M == 1024 && L.sh_gu8.K == kMoeHidden &&
+    return L.sh_gu8.scale && L.sh_dn8.w && L.sh_dn8.scale && L.sh_gu8.M == 2 * kMoeInner && L.sh_gu8.K == kMoeHidden &&
            L.sh_dn8.M == kMoeHidden && L.sh_dn8.K == kMoeInner && L.sh_gu8.chains == pl.sh_gu && L.sh_dn8.chains == pl.sh_down;
 }
 
@@ -1195,7 +1214,7 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
         SharedGu8A8P p{};
         p.n_live = n_live, p.n = ncap, p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.x = x, p.ldx = ldx, p.q = s.a8x,
         p.xs = s.a8xs, p.hs = s.hs, p.xh = s.xh;
-        if ((e = stage8<int8_t>(p, kMoeHidden, L.sh_gu8.chains, 64, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage8<int8_t>(p, kMoeHidden, L.sh_gu8.chains, kMoeGuTiles, ncap, st, pdl)) != cudaSuccess) return e;
     }
     const int jobs_max = ncap * kMoeTopK < kMoeExperts ? ncap * kMoeTopK : kMoeExperts;
     if (L.a8) {   // stage 2 moe_a8: the W4A8 routed experts (moe_a8.cuh), the arithmetic of moe_prompt's
@@ -1253,17 +1272,17 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
         SharedDn8A8P p{};
         p.n_live = n_live, p.n = ncap, p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.q = s.a8h, p.qs = s.a8hs,
         p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage8<int8_t>(p, kMoeInner, L.sh_dn8.chains, 128, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage8<int8_t>(p, kMoeInner, L.sh_dn8.chains, kMoeDnTiles, ncap, st, pdl)) != cudaSuccess) return e;
     } else if (w4) {
         SharedDn4P p{};
         p.n_live = n_live, p.n = ncap, p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2, p.hs = s.hs,
         p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage<kNVFP4, uint16_t>(p, kMoeInner, L.sh_dn4.chains, 128, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage<kNVFP4, uint16_t>(p, kMoeInner, L.sh_dn4.chains, kMoeDnTiles, ncap, st, pdl)) != cudaSuccess) return e;
     } else if (k8) {
         SharedDn8P p{};
         p.n_live = n_live, p.n = ncap, p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.hs = s.hs, p.lg = s.logits,
         p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-        if ((e = stage8<uint16_t>(p, kMoeInner, L.sh_dn8.chains, 128, ncap, st, pdl)) != cudaSuccess) return e;
+        if ((e = stage8<uint16_t>(p, kMoeInner, L.sh_dn8.chains, kMoeDnTiles, ncap, st, pdl)) != cudaSuccess) return e;
     } else {
         SharedDnP p{};
         p.n_live = n_live, p.n = ncap, p.w = u8(L.sh_down), p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y,
@@ -1459,7 +1478,8 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
                             bool pdl) {
     const MoePlans pl = moe_plans();
     // The tile kernels are instantiated for the block's fixed K-plans.
-    if (pl.router != 8 || pl.sh_gu != 8 || pl.sh_down != 4 || pl.gu != 4 || pl.dn != 2 || !shared8_ok(L))
+    if (pl.router != kPlRouter || pl.sh_gu != kPlShGu || pl.sh_down != kPlShDn || pl.gu != kPlGu || pl.dn != kPlDn ||
+        !shared8_ok(L))
         return cudaErrorInvalidValue;
     if (!kMoeA8Ready && (L.a8 || L.a4 || L.sh_gu8.w || L.sh_gu4.w)) return cudaErrorNotSupported;   // moe.h kMoeA8Ready
     if (L.yfmt != kMoeYf16 && s.yfmt == kMoeYf16) return cudaErrorInvalidValue;   // f32 y does not fit the scratch
@@ -1480,7 +1500,7 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
     // expansion waits for the previous kernel (the last call's shared down may still read w16). Same bits.
     const bool k8 = L.sh_gu8.w != nullptr, k8x = k8 && s.w16, w4 = L.sh_gu4.w != nullptr;
     uint16_t* const gu16 = s.w16;
-    uint16_t* const dn16 = k8x ? s.w16 + 1024ull * kMoeHidden : nullptr;
+    uint16_t* const dn16 = k8x ? s.w16 + 2ull * kMoeInner * kMoeHidden : nullptr;
     if (k8x) {
         if ((e = prod8_expand(L.sh_gu8, gu16, st, pdl)) != cudaSuccess) return e;
         if ((e = prod8_expand(L.sh_dn8, dn16, st, pdl)) != cudaSuccess) return e;
@@ -1491,9 +1511,9 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
     };
     {
         RouterT p{};
-        const int grid = dense(p, 17);
+        const int grid = dense(p, kMoeRouterTiles + 1);
         p.wr = u8(L.router), p.wg = u8(L.gate_vec), p.xb = xb, p.ldx = ld16, p.lg = s.logits;
-        if ((e = tilecore::launch<TileCfg<kBF16, 8>>(p, kMoeHidden, grid, st, pdl)) != cudaSuccess) return e;
+        if ((e = tilecore::launch<TileCfg<kBF16, kPlRouter>>(p, kMoeHidden, grid, st, pdl)) != cudaSuccess) return e;
     }
     if ((e = launch(p_route_kernel, (ncap + 7) / 8, 256, 0, st, pdl, static_cast<const float*>(s.logits), ncap, n_live,
                     L.force, s.idx, s.w, s.cnt)) != cudaSuccess)
@@ -1510,19 +1530,19 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
             cudaSuccess)
             return e;
         SharedGuA8 p{};
-        const int grid = dense(p, 64);
+        const int grid = dense(p, kMoeGuTiles);
         p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.q = s.a8x, p.xs = s.a8xs, p.hs = s.hs;
         if ((e = tilecore::launch<A8Cfg>(p, kMoeHidden, grid, st, pdl)) != cudaSuccess) return e;
     } else {
         auto go = [&](auto fmt) {
             constexpr int FMT = decltype(fmt)::value;
             SharedGuT<FMT> p{};
-            const int grid = dense(p, 64);
+            const int grid = dense(p, kMoeGuTiles);
             p.w = FMT == kInt8 ? L.sh_gu8.w : k8x ? u8(gu16) : u8(L.sh_gu), p.scale = k8 ? L.sh_gu8.scale : nullptr;
             p.xb = xb, p.ldx = ld16, p.hs = s.hs;
             if constexpr (FMT == kNVFP4)   // dense_w4: f16 rows (xh, the routed experts' input) and hs as f16
                 p.w = u8(L.sh_gu4.w), p.s = u8(L.sh_gu4.s), p.scale2 = L.sh_gu4.scale2, p.xb = xh;
-            return tilecore::launch<TileCfg<FMT, 8>>(p, kMoeHidden, grid, st, pdl);
+            return tilecore::launch<TileCfg<FMT, FMT == kBF16 ? kPlShGu : 8>>(p, kMoeHidden, grid, st, pdl);
         };
         e = w4 ? go(std::integral_constant<int, kNVFP4>{})
                : k8 && !k8x ? go(std::integral_constant<int, kInt8>{}) : go(std::integral_constant<int, kBF16>{});
@@ -1537,7 +1557,7 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
             cudaSuccess)
             return e;
         SharedDnA8 p{};
-        const int grid = dense(p, 128);
+        const int grid = dense(p, kMoeDnTiles);
         p.w = L.sh_dn8.w, p.scale = L.sh_dn8.scale, p.q = s.a8h, p.qs = s.a8hs, p.lg = s.logits, p.wts = s.w, p.y = s.y,
         p.yf = L.yfmt, p.out = out, p.ldo = ldo;
         if ((e = tilecore::launch<A8Cfg>(p, kMoeInner, grid, st, pdl)) != cudaSuccess) return e;
@@ -1545,11 +1565,11 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
         auto go = [&](auto fmt) {
             constexpr int FMT = decltype(fmt)::value;
             SharedDnT<FMT> p{};
-            const int grid = dense(p, 128);
+            const int grid = dense(p, kMoeDnTiles);
             p.w = FMT == kInt8 ? L.sh_dn8.w : k8x ? u8(dn16) : u8(L.sh_down), p.scale = k8 ? L.sh_dn8.scale : nullptr;
             p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
             if constexpr (FMT == kNVFP4) p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2;
-            return tilecore::launch<TileCfg<FMT, FMT == kNVFP4 ? 2 : 4>>(p, kMoeInner, grid, st, pdl);
+            return tilecore::launch<TileCfg<FMT, FMT == kNVFP4 ? 2 : FMT == kBF16 ? kPlShDn : 4>>(p, kMoeInner, grid, st, pdl);
         };
         e = w4 ? go(std::integral_constant<int, kNVFP4>{})
                : k8 && !k8x ? go(std::integral_constant<int, kInt8>{}) : go(std::integral_constant<int, kBF16>{});

@@ -20,3 +20,6 @@ target_compile_definitions(tree_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}"
 add_executable(spec_tests spec_tests.cpp common.h)
 target_link_libraries(spec_tests PRIVATE fp4_engine fp4_json fp4_text)
 target_compile_definitions(spec_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+# layer_dump: streams after every layer for the last of a list of ids (debug pass), against tools/ref. Loads the model.
+add_executable(layer_dump layer_dump.cpp)
+target_link_libraries(layer_dump PRIVATE fp4_engine)

@@ -17,6 +17,8 @@ Checkpoints (duck interface of forward_ref.Checkpoint: dir, t, raw(name), w(name
         forward_ref.Model and this Model on the same ids (local checkpoint): logits bitwise equal, top-10 equal
     python -I tools/ref/forward_ref_fn.py run [--model-dir DIR | --hf REPO[@REV]] (IDS | --text "...") [--text ...]
         top-10 next tokens after each prompt (several --text: one forward over all of them)
+    python -I tools/ref/forward_ref_fn.py dump OUT IDS --model-dir DIR
+        streams after the embedding and every layer, experts and logits of the last id (tests/forward/layer_dump)
 Without --model-dir or --hf: --hf nvidia/Qwen3.8-Flash-Next-NVFP4. --text needs the Qwen tokenizer (tokenizer_ref.py
 with the local Qwen4 tiktoken.model, identical to Flash-Next's tokenizer.json: same 248,044 tokens, merges, split
 pattern and specials); without the `regex` module only ASCII text is accepted.
@@ -921,6 +923,28 @@ def cmd_run(ck, prompts: list[list[int]], labels: list[str]) -> int:
     return 0
 
 
+def cmd_dump(ck, ids: list[int], out: str) -> int:
+    """Streams of the last position after the embedding and after every layer, its experts and logits, in the
+    files tests/forward/layer_dump writes (f32 [layers + 1][4 hidden], i32 [layers][top-k], f32 [vocab])."""
+    m = Model(ck)
+    last = len(ids) - 1
+    ys, moe = [], m.moe
+    def moe_tap(x, L):   # the MLP block's output of the last row
+        y, idx, wr = moe(x, L)
+        ys.append(np.asarray(y[last], np.float32))
+        return y, idx, wr
+    m.moe = moe_tap
+    res = m.forward([ids], dump=[[last]], logits_at=[[last]])
+    np.stack(ys).tofile(out + ".mlpy")
+    res["streams"][0].astype(np.float32).tofile(out + ".streams")
+    res["experts"][0].astype(np.int32).tofile(out + ".experts")
+    res["expert_weights"][0].astype(np.float32).tofile(out + ".weights")
+    res["inject"][0].astype(np.float32).tofile(out + ".inject")
+    res["logits"][0].astype(np.float32).tofile(out + ".logits")
+    print(f"dump: {len(ids)} ids, next token {int(np.argmax(res['logits'][0]))}, {res['seconds']:.1f} s")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     def opt(flag):
         nonlocal argv
@@ -941,6 +965,8 @@ def main(argv: list[str]) -> int:
     cmd = argv[0]
     if cmd == "compare":
         return cmd_compare(Path(model_dir or QWEN4_DIR), [int(s) for s in argv[1].split(",")])
+    if cmd == "dump":   # dump <out prefix> <id,id,...> --model-dir D
+        return cmd_dump(LocalCheckpoint(model_dir), [int(v) for v in argv[2].split(",")], argv[1])
     if cmd == "run":
         if model_dir:
             ck = LocalCheckpoint(model_dir)

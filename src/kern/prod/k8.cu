@@ -623,9 +623,10 @@ __global__ void __launch_bounds__(256) quantize_kernel(const uint16_t* src, int 
 }  // namespace
 
 int prod8_chains(int M, int K) {
+    // every chain an even number of steps (prod8's loads of 2 steps); powers of two as Qwen4's K keep 2 at least
     const int steps = K / 64, tiles = M / 16;
-    int c = 2;
-    while (c < 8 && tiles * c < 256 && steps % (2 * c) == 0 && steps / (2 * c) >= 2) c *= 2;
+    int c = steps % 4 == 0 ? 2 : 1;
+    while (c < 8 && tiles * c < 256 && steps % (4 * c) == 0 && steps / (2 * c) >= 2) c *= 2;
     return c;
 }
 

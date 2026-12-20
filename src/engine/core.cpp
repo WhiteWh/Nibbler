@@ -706,7 +706,7 @@ struct Core::Impl {
     void snap_layout();
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
-    Result<void> map_ngram(int ple_layer);
+    Result<void> map_ngram(int ple_layer, float* scale);
     Result<void> convert_stage2();
     // gu8: the parts are gate and up of the shared expert, rows interleaved by 8 (moe_interleave_gate_up) on the device
     Result<void> convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix* out, const std::vector<W4Part>& parts = {},
@@ -2039,10 +2039,7 @@ Result<void> Core::Impl::describe_layers() {
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_offsets"), cs.O, 128));
         if constexpr (ple::kSharded) {
             // a BF16 scale (Flash-Next), exact in f32; the shards where the file has them, mapped read-only
-            uint16_t sb = 0;
-            FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &sb, 2));
-            cs.scale = std::bit_cast<float>(static_cast<uint32_t>(sb) << 16);
-            FP4_TRY(map_ngram(l));
+            FP4_TRY(map_ngram(l, &cs.scale));
         } else {
             FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &cs.scale, 4));
             const load::Region& tbl = w->plan().regions[w->plan().ngram_region];
@@ -2140,9 +2137,9 @@ Result<void> Core::Impl::describe_layers() {
 // ple::kSharded: maps the file of the n-gram shards read-only and points ple_gather at it, with each shard's offset.
 // The GPU reads the rows through the page cache (pageable memory access): a table larger than the free memory is
 // read from disk as the rows are needed, and its pages can be dropped again.
-Result<void> Core::Impl::map_ngram(int l) {
+Result<void> Core::Impl::map_ngram(int l, float* scale) {
 #ifdef _WIN32
-    (void)l;
+    (void)l, (void)scale;
     return fail("the mapped n-gram table needs Linux");
 #else
     if constexpr (!ple::kSharded) return {};
@@ -2157,17 +2154,36 @@ Result<void> Core::Impl::map_ngram(int l) {
         if (!t || t->bytes != ple::kShardRows * ple::kRowBytes) return fail("n-gram shard {} missing or not {} bytes", k, ple::kShardRows * ple::kRowBytes);
         if (file != UINT32_MAX && t->file != file) return fail("n-gram shards in more than one file");
         file = t->file, off[k] = t->offset, lo = std::min(lo, t->offset), hi = std::max(hi, t->offset + t->bytes);
+        if (t->offset % 2) return fail("n-gram shard {} at an odd file offset", k);
     }
     const std::filesystem::path& path = idx.files()[file];
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return fail("cannot open {}", path.string());
     const off_t size = ::lseek(fd, 0, SEEK_END);
-    void* p = size > 0 && static_cast<uint64_t>(size) >= hi ? ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_SHARED, fd, 0)
+    // ple's load_piece reads up to 16 bytes past a row's end when the shard is not 16-byte aligned
+    void* p = size > 0 && static_cast<uint64_t>(size) >= hi + 16 ? ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_SHARED, fd, 0)
                                                              : MAP_FAILED;
     ::close(fd);
     if (p == MAP_FAILED) return fail("cannot map {}", path.string());
     ::madvise(p, static_cast<size_t>(size), MADV_RANDOM);
     ngram_map.p = p, ngram_map.bytes = static_cast<size_t>(size);
+    // the scale: one BF16 (Flash-Next) or f32 value, in any of the main files
+    const model::TensorInfo* st = idx.find(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"));
+    if (!st || st->ndim > 1 || (st->dtype != model::DType::bf16 && st->dtype != model::DType::f32) ||
+        st->bytes != (st->dtype == model::DType::bf16 ? 2u : 4u))
+        return fail("n-gram weight_scale: missing or not one BF16 / f32 value");
+    uint8_t sb[4] = {};
+    {
+        const int sfd = ::open(idx.files()[st->file].c_str(), O_RDONLY | O_CLOEXEC);
+        const ssize_t got = sfd >= 0 ? ::pread(sfd, sb, st->bytes, static_cast<off_t>(st->offset)) : -1;
+        if (sfd >= 0) ::close(sfd);
+        if (got != static_cast<ssize_t>(st->bytes)) return fail("cannot read the n-gram weight_scale");
+    }
+    uint32_t bits = 0;
+    if (st->bytes == 2) bits = static_cast<uint32_t>(sb[0] | sb[1] << 8) << 16;
+    else std::memcpy(&bits, sb, 4);
+    *scale = std::bit_cast<float>(bits);
+    if (!(*scale > 0.f) || !std::isfinite(*scale)) return fail("n-gram weight_scale {}", *scale);
     ple_gather.table = static_cast<const uint8_t*>(p);
 #if defined(NIBBLER_MODEL_FLASH_NEXT)
     for (int k = 0; k < ple::kShards; ++k) ple_gather.shard_off[k] = off[k];
@@ -4673,7 +4689,9 @@ unsigned stage2_from_env() {
 }
 
 unsigned serve_stage2() {
-    if constexpr (!hc::kTuned) return 0u;   // the stage-2 forms exist for the Qwen4 shapes only (other geometries: stage 1)
+    // other geometries: the K8 dense forms that are not tied to Qwen4's shapes (hc e4m3, head2, the K8 shared expert
+    // and the 8-bit MoE forms are)
+    if constexpr (!hc::kTuned) return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY;
     unsigned m = kStageServe;
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;
@@ -5000,6 +5018,7 @@ bool Core::step_debug(int slot, int token, const int* force, StepResult* out, De
                 const size_t i = static_cast<size_t>(c) * kH + d;
                 dbg->streams[(l + 1ull) * kW + i] = std::fmaf(wm[4 * l + c], Y[static_cast<size_t>(l) * kH + d], R[static_cast<size_t>(l) * kW + i]);
             }
+    dbg->mlp_R = R, dbg->mlp_y = Y;
     dbg->experts.resize(kLayers * kEK);
     std::memcpy(dbg->experts.data(), idx.data(), idx.size() * 4);
     dbg->inject.resize(kLayers * 8);
