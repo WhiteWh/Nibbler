@@ -1091,6 +1091,14 @@ double Core::Impl::graph_estimate() const {
 
 Result<void> Core::Impl::init() {
     const auto t0 = Clock::now();
+    {   // YaRN past the model's native window (factor = context / native, as llama.cpp-based servers set it);
+        // NIBBLER_YARN=<factor> sets it, 0 turns it off
+        const int native = geom::G::max_positions;
+        double f = opt.max_context > native ? static_cast<double>(opt.max_context) / native : 0.0;
+        if (const char* e = std::getenv("NIBBLER_YARN"); e && *e) f = std::atof(e);
+        FP4_CUDA(qsa::set_yarn(f, native));
+        if (f > 1.0 && opt.verbose) std::printf("rope: YaRN factor %.3f past %d positions\n", f, native);
+    }
     // Where the start's time goes, step by step (issues #6/#7 asked where a DGX Spark's 14 s went beyond the load).
     std::string steps;
     double step_at = 0;

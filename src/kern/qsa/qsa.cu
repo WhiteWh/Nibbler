@@ -9,6 +9,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -31,12 +33,19 @@ __constant__ uint32_t kInvFreq[32] = {
 
 // Lane i's rotary pair for position p: the float32 angle float32(p) * inv_freq[i] (one rounding, spec 03 4.2), its
 // cosine and sine in float64 rounded once to float32. One function for every path (prompt, window, single token).
+// YaRN (set_yarn, contexts past the model's native window): inv_freq blended between extrapolation and
+// interpolation, cos and sin scaled by the attention factor. Off: the exact form above, bit for bit.
+__constant__ int kYarnOn = 0;
+__constant__ float kYarnInv[32];
+__constant__ float kYarnM = 1.0f;
 __device__ __forceinline__ void rope_lane(int p, int lane, float& c, float& s) {
-    const float ang = __fmul_rn((float)p, __uint_as_float(kInvFreq[lane]));
+    const bool yarn = kYarnOn != 0;
+    const float ang = __fmul_rn((float)p, yarn ? kYarnInv[lane] : __uint_as_float(kInvFreq[lane]));
     double sd, cd;
     sincos((double)ang, &sd, &cd);
     c = (float)cd;
     s = (float)sd;
+    if (yarn) c = __fmul_rn(c, kYarnM), s = __fmul_rn(s, kYarnM);
 }
 // Three position axes (M-RoPE, spec 16 3.1): frequency i takes axis i mod 3 (the reference overwrites frequencies
 // 1, 4, .., 31 of the T row with H and 2, 5, .., 29 with W), then the one-axis arithmetic. t = h = w = p is
@@ -3551,4 +3560,27 @@ cudaError_t commit(const Commit& C, cudaStream_t s, bool pdl) {
     return launch(commit_kernel, dim3(C.max_slots, kLayers), dim3(kIdxDim), 0, s, pdl, C);
 }
 
+
+// YaRN as Hugging Face's _compute_yarn_parameters (beta_fast 32, beta_slow 1, attention factor 0.1 ln(f) + 1) over
+// the 64 rotary dimensions, base 1e7, native window `native`; factor <= 1 turns it off.
+cudaError_t set_yarn(double factor, int native) {
+    int on = factor > 1.0 ? 1 : 0;
+    if (!on) return cudaMemcpyToSymbol(kYarnOn, &on, sizeof on);
+    const double base = 1e7, dim = 64, pi = 3.14159265358979323846;
+    auto corr = [&](double rot) { return dim * std::log(native / (rot * 2 * pi)) / (2 * std::log(base)); };
+    double lo = std::floor(corr(32)), hi = std::ceil(corr(1));
+    lo = std::max(lo, 0.0), hi = std::min(hi, dim - 1);
+    if (lo == hi) hi += 0.001;
+    float inv[32];
+    for (int i = 0; i < 32; ++i) {
+        const double pf = std::pow(base, 2 * i / dim);
+        const double ramp = std::clamp((i - lo) / (hi - lo), 0.0, 1.0), ext = 1.0 - ramp;
+        inv[i] = static_cast<float>((1.0 / (factor * pf)) * (1.0 - ext) + (1.0 / pf) * ext);
+    }
+    const float m = static_cast<float>(0.1 * std::log(factor) + 1.0);
+    cudaError_t e = cudaMemcpyToSymbol(kYarnInv, inv, sizeof inv);
+    if (e == cudaSuccess) e = cudaMemcpyToSymbol(kYarnM, &m, sizeof m);
+    if (e == cudaSuccess) e = cudaMemcpyToSymbol(kYarnOn, &on, sizeof on);
+    return e;
+}
 }   // namespace fp4::qsa

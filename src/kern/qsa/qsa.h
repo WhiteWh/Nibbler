@@ -234,6 +234,8 @@ struct Commit {
 //         the same bits the rows get one at a time. Scores and selection run in tiles of tile_rows rows: L.scores
 //         and L.hist hold tile_rows rows (not rows_cap); sel, qn, iq, rwin and out hold rows_cap rows; part_o and
 //         part_ml are not used. Commit the TAIL afterwards with commit() as for a window (keep = nrows).
+// YaRN past the native window (factor = context / native, as llama.cpp-based servers set it); factor <= 1: off.
+cudaError_t set_yarn(double factor, int native);
 cudaError_t prep(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t score(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
