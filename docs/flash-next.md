@@ -28,7 +28,7 @@ A server is built for one model's sizes (`src/model/geometry.h`): the Flash-Next
 ```bash
 NIBBLER_CMAKE_ARGS=-DNIBBLER_MODEL_FLASH_NEXT=ON bash build.sh fn all     # binaries in build/fn/bin
 build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3.8-Flash-Next-DFlash2> \
-    --w4-file <flash-next-w4>/dense-nvfp4.safetensors --slots 3 --ctx 524288 --kv-gib 22 --snapshots 8
+    --w4-file <flash-next-w4>/dense-nvfp4.safetensors --slots 3 --ctx 524288 --kv-gib 21 --snapshots 8 --image-cache-mib 128
 ```
 
 - The n-gram table (51 GB) is not copied into memory: the engine maps its file read-only and the GPU reads its rows
@@ -36,7 +36,10 @@ build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3
 - **Pictures.** Flash-Next's vision tower is Qwen4's (same 27 blocks, 1152 wide), with the merger writing 2560-wide
   rows instead of 2048: the same kernels, the width from `geom::G::hidden`. It reads text in screenshots, several
   pictures in one request, in all three chat APIs, and a picture inside a 35K-token prompt (35 s to read). It takes
-  1.6 GB (tower 1.1, picture cache 0.5): at 3 x 512K the free memory after the start is 7.6 GiB instead of 9.
+  1.6 GB (tower 1.1, picture cache 0.5). At 3 x 512K with `--kv-gib 22` three 500K prompts arriving at once took the
+  free memory down to 3 GiB; `--kv-gib 21 --image-cache-mib 128` (1,522,688 tokens, still 3 x 504K) keeps it at
+  7.3 GiB or more: the long-document test found 3/3 on both turns, each second turn read 32-46 new tokens in 0.2 s.
+  Fewer than 8 snapshots lose the second turns' cache (each re-read 504K in about 4 minutes).
   `vision_tests t2` (the image rows through chunk borders give the bits of the plain read) passes with Flash-Next's
   own fixture (`tools/ref/vision_t2_fn.py`); `--no-vision` leaves the tower out.
 - The drafter's taps are the mean of the four hyper-connection streams after layers 5, 15, 25, 35 and 45, as its
