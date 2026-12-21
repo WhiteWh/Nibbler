@@ -321,6 +321,9 @@ struct Parser::Impl {
             if (id == think_close_id) {
                 state = State::content;
                 think_open = false;
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+                lead = true;   // Flash-Next writes "\n</think>\n\n": the answer starts after those newlines
+#endif
             } else if (id == call_open_id && track.call_may_open()) {
                 pending = true;   // a call opens here if "<function=" follows
                 pending_text.clear();

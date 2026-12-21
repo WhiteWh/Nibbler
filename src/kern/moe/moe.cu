@@ -1518,10 +1518,12 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
     if ((e = launch(p_route_kernel, (ncap + 7) / 8, 256, 0, st, pdl, static_cast<const float*>(s.logits), ncap, n_live,
                     L.force, s.idx, s.w, s.cnt)) != cudaSuccess)
         return e;
-    if ((e = launch(p_plan_kernel, 1, 256, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor, qt, s.nq, s.qdone,
+    // one thread per expert (the scans and the last expert's tile count assume it)
+    if ((e = launch(p_plan_kernel, 1, kMoeExperts, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor, qt, s.nq, s.qdone,
                     L.a8 || L.a4 ? a8::kBN : kExpBN, L.a8 && !L.a4 && L.a8form == kMoeA8E2 ? a8_gate(s) : nullptr)) != cudaSuccess)
         return e;
-    if ((e = launch(p_scatter_kernel, (P + 255) / 256, 256, 0, st, pdl, static_cast<const int*>(s.idx), ncap, n_live,
+    // at least kMoeExperts threads: the scatter also clears every expert's counter for the next call
+    if ((e = launch(p_scatter_kernel, (std::max(P, kMoeExperts) + 255) / 256, 256, 0, st, pdl, static_cast<const int*>(s.idx), ncap, n_live,
                     s.cursor, s.spair, s.cnt)) != cudaSuccess)
         return e;
     const bool a8 = k8 && !k8x && s.a8x;

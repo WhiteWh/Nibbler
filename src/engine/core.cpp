@@ -842,7 +842,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     const bool snap_auto = opt.snapshots < 0;
     if (snap_auto) opt.snapshots = kSnapAuto;   // more below if the KV pool grows and the RAM has room
     stage2g = (opt.stage2 < 0 ? stage2_from_env() : static_cast<unsigned>(opt.stage2)) & (kStageAvailable | kStageDenseA8 | kStageDenseW4);
-    if constexpr (!hc::kTuned) stage2g &= serve_stage2();   // other geometries: only the forms built for them
+    if constexpr (!hc::kTuned) stage2g &= serve_stage2() | kStageKv8;   // other geometries: the forms built for them (kv8: --kv8)
     a8 = (stage2g & kStageDenseA8) != 0;
     w4 = (stage2g & kStageDenseW4) != 0;
     // NIBBLER_HEAD_APPROX=C (src/kern/head README "Approximate head"): the stage-2 head screens with an NVFP4 copy of the
@@ -2841,11 +2841,13 @@ Result<void> Core::Impl::convert_stage2() {
         for (int l = 0; l < kLayers; ++l) {
             if (!(mask_shared >> l & 1)) continue;
             kern::MoeLayer& M = moe[l];
-            const double mk = 1024.0 * kH + static_cast<double>(kH) * kern::kMoeInner;
+            constexpr int kShGu = 2 * kern::kMoeInner;   // gate + up rows, interleaved (1,024 for Qwen4)
+            const double mk = static_cast<double>(kShGu) * kH + static_cast<double>(kH) * kern::kMoeInner;
             if (w4 && !w4_skip("shared", l)) {   // dense_w4: NVFP4 instead of K8, gate/up rows interleaved like the
                                                  // relayout (src/kern/moe README "Shared expert as NVFP4"); K-plans 8, 2
-                FP4_TRY(convert_w4(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu4,
-                                   {{lname(l, "mlp.shared_expert.gate_proj"), 512}, {lname(l, "mlp.shared_expert.up_proj"), 512}},
+                FP4_TRY(convert_w4(bf16_matrix(M.sh_gu, kShGu, kH), &M.sh_gu4,
+                                   {{lname(l, "mlp.shared_expert.gate_proj"), kern::kMoeInner},
+                                    {lname(l, "mlp.shared_expert.up_proj"), kern::kMoeInner}},
                                    true));
                 FP4_TRY(convert_w4(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn4,
                                    {{lname(l, "mlp.shared_expert.down_proj"), kH}}));
@@ -2855,10 +2857,10 @@ Result<void> Core::Impl::convert_stage2() {
                 continue;
             }
             w4_kept += 2 * w4;   // gate+up and down
-            FP4_TRY(convert(bf16_matrix(M.sh_gu, 1024, kH), &M.sh_gu8));
+            FP4_TRY(convert(bf16_matrix(M.sh_gu, kShGu, kH), &M.sh_gu8));
             FP4_TRY(convert(bf16_matrix(M.sh_down, kH, kern::kMoeInner), &M.sh_dn8));
             M.sh_gu8.chains = pl.sh_gu, M.sh_dn8.chains = pl.sh_down;
-            fam_bytes[3] -= mk - 4.0 * (1024 + kH);
+            fam_bytes[3] -= mk - 4.0 * (kShGu + kH);
         }
     }
     if (stage2g & kStageMoeY)   // y as f16 in every layer, decode and prompt paths alike (MoeLayer::yfmt)
@@ -4440,7 +4442,7 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
     const SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     FP4_CUDA(cudaMemsetAsync(hash_acc, 0, 64, cs));
-    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * kGL * gdn::kStateFloats, 30 * gdn::kStateFloats, 0, hash_acc + 0, cs));
+    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * kGL * gdn::kStateFloats, kGL * gdn::kStateFloats, 0, hash_acc + 0, cs));
     // TAIL: only the entries of the open group's committed positions 4 floor(pos/4) .. pos-1 mean anything
     for (int l = 0; l < qsa::kLayers; ++l)
         for (int p = st.pos & ~3; p < st.pos; ++p)

@@ -35,6 +35,9 @@ enum Fixed : int16_t {
     kSysHead, kUserHead, kAsstHead, kToolHead, kImEndNl, kNlImEndNl, kImEnd, kNl, kNlNl, kThinkOpen, kThinkClose,
     kToolsHead, kToolsTail, kCallOpen, kCallClose, kImage, kVideo,
     kEffortOff, kEffortLow, kEffortHigh, kEffortXhigh, kCallExample,
+    // Qwen3.8-Flash-Next's own format (its chat_template.jinja; render_flash_next)
+    kFnXhigh, kFnLow, kFnToolsHead, kFnToolsTail, kFnThinkOpen, kFnThinkClose, kFnThinkEmpty, kFnUserBare,
+    kFnRespOpen, kFnRespClose,
     kFixedCount
 };
 
@@ -68,7 +71,35 @@ constexpr FixedText kFixed[kFixedCount] = {
     {"Reasoning effort is set to high.", false},
     {"Reasoning effort is set to xhigh.", false},
     {"<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", false},
+    {"Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider "
+     "plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+     false},
+    {"Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without "
+     "unnecessary elaboration.",
+     false},
+    {"# Tools\n\nYou have access to the following functions:\n\n<tools>", true},
+    {"\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n"
+     "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+     "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+     "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified "
+     "format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- "
+     "Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural "
+     "language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question "
+     "like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+     true},
+    {"<think>\n", true},
+    {"\n</think>\n\n", true},
+    {"<think>\n\n</think>\n\n", true},
+    {"<|im_start|>user", true},
+    {"\n<tool_response>\n", true},
+    {"\n</tool_response>", true},
 };
+
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+constexpr bool kFlashNextFormat = true;
+#else
+constexpr bool kFlashNextFormat = false;
+#endif
 
 constexpr Fixed kHeadOf[4] = {kSysHead, kUserHead, kAsstHead, kToolHead};
 
@@ -358,6 +389,7 @@ struct Encoder::Impl {
     bool read_calls(const Value& calls, Prompt::Scratch& s, std::string* error) const;
     bool read_tools(const Value& req, Prompt& out, std::string* error) const;
     void render(Prompt& out, const EncodeOptions& eo) const;
+    void render_flash_next(Prompt& out, const EncodeOptions& eo) const;
     void tokenize(Prompt& out, const EncodeOptions& eo) const;
 };
 
@@ -684,6 +716,145 @@ bool Encoder::Impl::read_request(const Value& req, Prompt& out, std::string* err
     return true;
 }
 
+// Qwen3.8-Flash-Next: the segments of its chat_template.jinja (add_vision_id off), in order. Efforts: off = the
+// template's enable_thinking false; low and xhigh its sentences; high = its medium (no sentence). Contents are trimmed
+// as the template's render_content|trim does; consecutive tool results share one user turn.
+void Encoder::Impl::render_flash_next(Prompt& out, const EncodeOptions& eo) const {
+    Prompt::Scratch& s = *out.scratch;
+    std::vector<Seg>& segs = s.segs;
+    int32_t turn = -1;
+    const auto fixed = [&](Fixed f) {
+        segs.push_back({kFixed[f].text.data(), static_cast<uint32_t>(kFixed[f].text.size()), f, kFixed[f].special,
+                        turn, -1});
+    };
+    const auto data = [&](std::string_view t) {
+        if (!t.empty()) segs.push_back({t.data(), static_cast<uint32_t>(t.size()), kNone, false, turn, -1});
+    };
+    const auto open_turn = [&](int32_t message, Role role) {
+        out.turns.push_back({message, role, 0, 0});
+        turn = static_cast<int32_t>(out.turns.size()) - 1;
+    };
+    const auto media = [&](const Part& p, const Msg& m) {
+        fixed(p.kind == PartKind::image ? kImage : kVideo);
+        segs.back().media = static_cast<int32_t>(out.media.size());
+        out.media.push_back({p.kind == PartKind::image ? MediaKind::image : MediaKind::video,
+                             static_cast<uint32_t>(m.source), p.index, 0, *p.value});
+    };
+    // a message's content, its outer white space gone up to the first and from the last media part
+    const auto content = [&](const Msg& m) -> bool {
+        const size_t begin = segs.size();
+        for (uint32_t p = m.parts_begin; p < m.parts_end; ++p) {
+            const Part& part = s.parts[p];
+            if (part.kind == PartKind::text) data(part.text);
+            else media(part, m);
+        }
+        for (size_t k = begin; k < segs.size(); ++k) {
+            if (segs[k].special) break;
+            const std::string_view t = py::lstrip({segs[k].p, segs[k].n});
+            segs[k].p = t.data();
+            segs[k].n = static_cast<uint32_t>(t.size());
+            if (!t.empty()) break;
+        }
+        for (size_t k = segs.size(); k > begin; --k) {
+            Seg& g = segs[k - 1];
+            if (g.n == 0) continue;
+            if (g.special) break;
+            const std::string_view t = py::rstrip({g.p, g.n});
+            g.n = static_cast<uint32_t>(t.size());
+            if (!t.empty()) break;
+        }
+        for (size_t k = begin; k < segs.size(); ++k)
+            if (segs[k].n) return true;
+        return false;
+    };
+
+    const std::vector<Msg>& msgs = s.msgs;
+    const bool lead_system = !msgs.empty() && msgs[0].role == Role::system;
+    const Fixed effort = out.effort == Effort::low ? kFnLow : out.effort == Effort::xhigh ? kFnXhigh : kNone;
+    open_turn(kServerTurn, Role::system);
+    if (!out.tools.empty()) {
+        fixed(kSysHead);
+        if (effort != kNone) {
+            fixed(effort);
+            fixed(kNlNl);
+        }
+        fixed(kFnToolsHead);
+        for (const ToolSpec& t : out.tools) {
+            const Value* inner = t.function.find("function");
+            const json::Member wrap[2] = {{"type", Value::string("function")},
+                                          {"function", inner ? *inner : t.function}};
+            const bool as_is = inner && t.function["type"].as_string() == "function";
+            s.tmp.clear();
+            json::dump(as_is ? t.function : Value::object(wrap), s.tmp, {.ensure_ascii = false});
+            fixed(kNl);
+            data(s.arena.copy(s.tmp));
+        }
+        fixed(kFnToolsTail);
+        if (lead_system) {
+            const size_t at = segs.size();
+            fixed(kNlNl);
+            if (!content(msgs[0])) segs.resize(at);
+        }
+        fixed(kImEndNl);
+    } else {
+        const size_t at = segs.size();
+        fixed(kSysHead);
+        if (effort != kNone) fixed(effort);
+        const size_t sep = segs.size();
+        if (effort != kNone) fixed(kNlNl);
+        const bool has = lead_system && content(msgs[0]);
+        if (!has) segs.resize(sep);
+        if (has || effort != kNone) fixed(kImEndNl);
+        else segs.resize(at);
+    }
+
+    ptrdiff_t last_user = -1;
+    for (size_t i = 0; i < msgs.size(); ++i)
+        if (msgs[i].role == Role::user) last_user = static_cast<ptrdiff_t>(i);
+    for (size_t i = lead_system ? 1 : 0; i < msgs.size(); ++i) {
+        const Msg& m = msgs[i];
+        open_turn(m.source, m.role);
+        if (m.role == Role::tool) {
+            if (i > 0 && msgs[i - 1].role != Role::tool) fixed(kFnUserBare);
+            fixed(kFnRespOpen);
+            content(m);
+            fixed(kFnRespClose);
+            if (i + 1 == msgs.size() || msgs[i + 1].role != Role::tool) fixed(kImEndNl);
+            continue;
+        }
+        fixed(kHeadOf[static_cast<int>(m.role)]);
+        if (m.role != Role::assistant) {
+            content(m);
+            fixed(kImEndNl);
+            continue;
+        }
+        if (out.preserve_thinking || static_cast<ptrdiff_t>(i) > last_user) {
+            const std::string_view r = py::strip(m.reasoning);
+            if (r.empty()) fixed(kFnThinkEmpty);   // one segment: its "\n\n" is one token in the template's text
+            else {
+                fixed(kFnThinkOpen);
+                data(r);
+                fixed(kFnThinkClose);
+            }
+        }
+        const bool has = content(m);
+        for (uint32_t c = m.calls_begin; c < m.calls_end; ++c) {
+            if (c > m.calls_begin) fixed(kNl);
+            else if (has) fixed(kNlNl);
+            fixed(kCallOpen);
+            data(s.calls[c].body);
+            fixed(kCallClose);
+        }
+        fixed(kImEndNl);
+    }
+    if (eo.add_generation_prompt) {
+        out.turns.push_back({kGenerationPrompt, Role::assistant, 0, 0});
+        turn = static_cast<int32_t>(out.turns.size()) - 1;
+        fixed(kAsstHead);
+        fixed(out.effort == Effort::off ? kFnThinkEmpty : kFnThinkOpen);
+    }
+}
+
 // The segments of encoding_qwen4.py's Qwen4ChatEncoder.encode, in order; empty ones are left out.
 void Encoder::Impl::render(Prompt& out, const EncodeOptions& eo) const {
     Prompt::Scratch& s = *out.scratch;
@@ -701,6 +872,7 @@ void Encoder::Impl::render(Prompt& out, const EncodeOptions& eo) const {
         turn = static_cast<int32_t>(out.turns.size()) - 1;
         fixed(kHeadOf[static_cast<int>(role)]);
     };
+    if constexpr (kFlashNextFormat) return render_flash_next(out, eo);
     const auto media = [&](const Part& p, const Msg& m) {
         fixed(p.kind == PartKind::image ? kImage : kVideo);
         segs.back().media = static_cast<int32_t>(out.media.size());
