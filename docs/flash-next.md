@@ -41,7 +41,9 @@ build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3
   7.3 GiB or more: the long-document test found 3/3 on both turns, each second turn read 32-46 new tokens in 0.2 s.
   Fewer than 8 snapshots lose the second turns' cache (each re-read 504K in about 4 minutes).
   `vision_tests t2` (the image rows through chunk borders give the bits of the plain read) passes with Flash-Next's
-  own fixture (`tools/ref/vision_t2_fn.py`); `--no-vision` leaves the tower out.
+  own fixture (`tools/ref/vision_t2_fn.py`); `--no-vision` leaves the tower out. Video works as with Qwen4 when
+  `ffmpeg` and `ffprobe` are on the PATH: a 4.5 s clip of two scenes (1,471 prompt tokens) is described in order
+  and its text read, in 2 s.
 - The drafter's taps are the mean of the four hyper-connection streams after layers 5, 15, 25, 35 and 45, as its
   model card says.
 
