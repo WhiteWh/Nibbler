@@ -1,23 +1,21 @@
-<h1><img src="docs/readme/mark.svg" height="26" alt=""> Nibbler for Qwen4-35B-A3B and Qwen3.8-Flash-Next (NVFP4)</h1>
+<h1><img src="docs/readme/title.svg" width="500" height="56" alt="Nibbler, NVFP4 LLM inference engine for NVIDIA Blackwell, on the RTX Spark and DGX Spark"></h1>
 
 **Streams 4-bit weights at memory speed.**
 
-Nibbler is an inference server for one model on one chip. It runs **Qwen4-35B-A3B**, a coding model, from NVIDIA's
-own 4-bit NVFP4 checkpoint, with the **DFlash 2** drafter. It is written from scratch in C++ and CUDA for the
-**NVIDIA RTX / DGX Spark**: the RTX Spark N1X laptops under Windows 11 on Arm, and the DGX Spark, whose GB10 is the
-same chip, under Linux. A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte.
+Nibbler is an inference engine for NVFP4 models on NVIDIA Blackwell: models whose weights ship in NVIDIA's 4-bit
+NVFP4 format, run at the speed of the GPU's memory. It is written from scratch in C++ and CUDA, kernel by kernel for
+the chip, with an engine core for each model it runs; every shortcut that costs precision has to pass a quality gate
+against the model as shipped ([Fast without shrinking the model](#fast-without-shrinking-the-model)).
+A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte.
 
-The same source also builds a server for **Qwen3.8-Flash-Next**, the family's larger model (512 experts, 48 layers),
-from [its NVFP4 checkpoint](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) with its own DFlash 2 drafter, on
-the 128 GB machines: 57-130 tok/s for one request, three agents with 512K tokens of context each
-([docs/flash-next.md](docs/flash-next.md)). `nibbler-hub` serves both behind one address and switches between them
-([docs/hub.md](docs/hub.md)).
+Today it runs on the Blackwell chip with unified memory, the **NVIDIA RTX / DGX Spark**: the RTX Spark N1X laptops
+under Windows 11 on Arm, and the DGX Spark, whose GB10 is the same chip, under Linux. Other Blackwell GPUs, such as
+the RTX 5090, are not supported yet. The models it runs are listed under [Features](#features).
 
-On the RTX Spark laptop it writes new code at 220-260 tokens a second and rewrites a file at up to 1,250. That is
-faster than every other engine we have measured for this model on that laptop ([Speed](#speed)). The server is an
-8 MB download: one program, with no Python, no runtime and no CUDA libraries to install. It loads the model in 10 to
-15 seconds (the model itself is a separate 45 GB download). It is made for coding agents, and it runs entirely on your
-machine, with no cloud and no account.
+On the RTX Spark laptop it writes new code at 220-260 tokens a second and rewrites a file at up to 1,250: faster than
+every other engine we have measured there with the same model ([Speed](#speed)). The server is an 8 MB download: one
+program, with no Python, no runtime and no CUDA libraries to install. It loads a model in 10 to 15 seconds. It is
+made for coding agents, and it runs entirely on your machine, with no cloud and no account.
 
 **To run it,** check that your machine has this chip ([Requirements](#requirements)), then install it
 ([Install](#install)):
@@ -39,11 +37,24 @@ machine, with no cloud and no account.
   [Fast without shrinking the model](#fast-without-shrinking-the-model)
 - **Run it:** [Requirements](#requirements) · [Install](#install) · [API compatibility](#api-compatibility) ·
   [Pictures and video](#pictures-and-video)
-- **The second model:** [Qwen3.8-Flash-Next](docs/flash-next.md) · [nibbler-hub](docs/hub.md)
 - **Work on it:** [Running it from the repository](#running-it-from-the-repository) ·
   [Repository map](#repository-map) · [Contributing](#contributing) · [License](#license)
 
 ## Features
+
+**Models**
+
+- **Qwen4-35B-A3B**, a coding model, from NVIDIA's own NVFP4 checkpoint
+  ([nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4)), with the DFlash 2 drafter
+  ([Requirements](#requirements) has the files).
+- **Qwen3.8-Flash-Next**, the family's larger model (512 experts, 48 layers), from NVIDIA's NVFP4 checkpoint
+  ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)) with its own DFlash 2
+  drafter, on the 128 GB machines: built from this repository with `-DNIBBLER_MODEL_FLASH_NEXT=ON`; 57-130 tok/s for
+  one request, three agents with 512K tokens of context each ([docs/flash-next.md](docs/flash-next.md)) `nibbler-hub` serves several
+  models behind one address and switches between them ([docs/hub.md](docs/hub.md)).
+- **Mistral 5 Nano 95B-A7B** (preview), in its own repository with its own engine core:
+  [Nibbler for Mistral 5 Nano](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano). The
+  [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs either server or both and switches between them.
 
 **Speed and quality**
 
@@ -806,6 +817,9 @@ Pull requests are welcome, against the `development` branch. Speed claims need n
 a DGX Spark, and the output has to stay the same: the rules, the checklist and the sign-off are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+Bugs go to the [issues](https://github.com/HelgeMagnusKeck/Nibbler/issues). News about Nibbler, and questions that
+are not bug reports: [@HelgeKeck15038 on X](https://x.com/HelgeKeck15038).
+
 ## License
 
 Nibbler's code and documentation are under the [MIT License](LICENSE). The model is not part of this repository:
@@ -818,5 +832,5 @@ external program that Nibbler runs when it is on the PATH, never linked or shipp
 
 ---
 
-<sub>The pictures are made by code: `docs/readme/stats.py` writes the scoreboard `stats.svg` (with the NVIDIA checkpoint card), `docs/readme/mark.py`
-the title's mark `mark.svg` (the app's icon, the nibble grid), and `tools/release/make_icon.py` writes the shortcuts' icon `installer/nibbler.ico`.</sub>
+<sub>The pictures are made by code: `docs/readme/stats.py` writes the scoreboard `stats.svg` (with the NVIDIA checkpoint card), `docs/readme/title.py`
+the title `title.svg` (with `mark.py`'s nibble grid, the app's icon), and `tools/release/make_icon.py` writes the shortcuts' icon `installer/nibbler.ico`.</sub>
