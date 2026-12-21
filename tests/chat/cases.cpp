@@ -12,6 +12,13 @@
 namespace fp4::chat::test {
 
 void test_cases(const text::Tokenizer& tok, const std::string& repo) {
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+    // cases.json is gen_cases.py's second implementation of the Qwen4 format; Flash-Next's format is checked against
+    // its own template in test_goldens (tests/golden/flash_next)
+    (void)tok, (void)repo;
+    std::printf("cases: Qwen4's format, not this model's (Flash-Next: goldens)\n");
+    return;
+#endif
     const double t0 = now_s();
     JsonFile f;
     if (!expect(f.load(repo + "/tests/chat/cases.json"), "cannot read tests/chat/cases.json (run gen_cases.py)")) return;

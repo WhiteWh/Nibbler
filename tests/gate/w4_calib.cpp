@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     }
     o.slots = 1;
     o.max_context = (seq + 256 + 255) / 256 * 256;
-    o.kv_gib = 1.0;
+    o.kv_gib = 4.0;   // the expert relayout's scratch (Flash-Next's 512 experts need more than 1 GiB)
     o.drafter = false;
     o.verbose = false;
     o.stage2 = static_cast<int>(engine::stage2_from_env());

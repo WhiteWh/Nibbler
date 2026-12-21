@@ -238,8 +238,39 @@ struct Parser::Impl {
 
     bool reasoning_like() const { return state == State::reasoning || (state == State::content && think_open); }
 
+    // Flash-Next writes "\n</think>" after the (trimmed) reasoning and "\n\n" / "\n" before a call: newlines at the
+    // end of reasoning or answer text are held back, dropped at </think> and at the reply's end, written out when
+    // more text follows (also after a call)
+    size_t held_nl = 0;
+    EventKind held_kind = EventKind::reasoning;
+
+    void text_out(EventKind kind, std::string_view t) {
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+        const size_t k = t.find_last_not_of('\n');
+        if (k == npos) {
+            if (held_nl && held_kind != kind) event(kind, {});   // writes the other kind's newlines out
+            held_kind = kind;
+            held_nl += t.size();
+            return;
+        }
+        event(kind, t.substr(0, k + 1));
+        held_kind = kind;
+        held_nl = t.size() - k - 1;
+        return;
+#endif
+        event(kind, t);
+    }
+
     void event(EventKind kind, std::string_view text, std::string_view nm = {}, std::string_view raw_text = {},
                bool complete = true) {
+        const bool text_kind = kind == EventKind::reasoning || kind == EventKind::content;
+        if (held_nl && kind == EventKind::end) held_nl = 0;   // the reply's end: the separator had nothing after it
+        if (held_nl && text_kind) {   // text follows: the newlines were part of it (also across a call)
+            const std::string nl(held_nl, '\n');
+            held_nl = 0;
+            event(held_kind, nl);
+        }
+        if (text.empty() && text_kind) return;
         if ((kind == EventKind::reasoning || kind == EventKind::content) && !raw.empty() && raw.back().kind == kind &&
             raw.back().off + raw.back().len == buf.size()) {
             buf += text;   // one text event per kind and token
@@ -260,7 +291,7 @@ struct Parser::Impl {
     void reasoning(std::string_view t) {
         if (t.empty()) return;
         track.feed(t);
-        event(EventKind::reasoning, t);
+        text_out(EventKind::reasoning, t);
     }
 
     void args_piece(std::string_view t) {
@@ -274,6 +305,7 @@ struct Parser::Impl {
         utf8 = text::Utf8Stream(tok);
         state = thinking ? State::reasoning : State::content;
         think_open = lead = pending = cut = quiet = false;
+        held_nl = 0;
         pending_text.clear();
         track.reset();
         end_reason = EndReason::stop;
@@ -302,7 +334,7 @@ struct Parser::Impl {
             lead = false;
         }
         if (reasoning_like()) reasoning(t);
-        else event(EventKind::content, t);
+        else text_out(EventKind::content, t);
     }
 
     void on_tag(TokenId id) {
@@ -323,6 +355,7 @@ struct Parser::Impl {
                 think_open = false;
 #ifdef NIBBLER_MODEL_FLASH_NEXT
                 lead = true;   // Flash-Next writes "\n</think>\n\n": the answer starts after those newlines
+                held_nl = 0;   // and the reasoning ends before them
 #endif
             } else if (id == call_open_id && track.call_may_open()) {
                 pending = true;   // a call opens here if "<function=" follows

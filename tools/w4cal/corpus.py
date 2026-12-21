@@ -55,9 +55,12 @@ def base_lib():
     if os.path.exists(cfg):
         for line in open(cfg, encoding='utf-8'):
             k, _, v = line.partition('=')
-            if k.strip() == 'home':
+            if k.strip() == 'home' and os.path.isdir(os.path.join(v.strip(), 'Lib')):
                 return os.path.join(v.strip(), 'Lib')
-    return os.path.join(sys.base_prefix, 'Lib')
+    if os.path.isdir(os.path.join(sys.base_prefix, 'Lib')):
+        return os.path.join(sys.base_prefix, 'Lib')
+    import sysconfig   # Linux, macOS: lib/python3.x
+    return sysconfig.get_paths(vars={'installed_base': sys.base_prefix, 'base': sys.base_prefix})['stdlib']
 
 
 # ------------------------------------------------------------------------------------------------ scrubbing

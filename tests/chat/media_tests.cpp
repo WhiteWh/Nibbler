@@ -163,7 +163,12 @@ void test_media(const text::Tokenizer& tok) {
             expect(decode(tok, std::span(p.ids).subspan(u.token_begin, u.token_end - u.token_begin)) ==
                        "<|im_start|>user\n" + S + repeat(I, 64) + E + "and" + S + repeat(I, 64) + E + "<|im_end|>\n",
                    "media three images: the first user turn");
-            expect(decode(tok, std::span(p.ids).subspan(p.turns.back().token_begin)) == "<|im_start|>assistant\n<think>",
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+            const std::string gen = "<|im_start|>assistant\n<think>\n";   // its template's generation prompt
+#else
+            const std::string gen = "<|im_start|>assistant\n<think>";
+#endif
+            expect(decode(tok, std::span(p.ids).subspan(p.turns.back().token_begin)) == gen,
                    "media three images: the generation prompt moved to the end");
         }
     }
@@ -185,7 +190,11 @@ void test_media(const text::Tokenizer& tok) {
             expect(expand_media(p, shapes, tok, spans, &err), "media between texts: %s", err.c_str());
             check_layout(tok, "between texts", old, p, {repeat(I, 72), repeat(I, 256), repeat(I, 72)}, spans);
             const std::string user = "<|im_start|>user\nLook at this:\n" + S + repeat(I, 256) + E + "\nWhat is it?<|im_end|>\n";
+#ifdef NIBBLER_MODEL_FLASH_NEXT   // tool results go into a user turn, each in <tool_response> tags
+            const std::string tool = "<|im_start|>user\n<tool_response>\n" + S + repeat(I, 72) + E + "\n</tool_response><|im_end|>\n";
+#else
             const std::string tool = "<|im_start|>tool\n" + S + repeat(I, 72) + E + "\n<|im_end|>\n";
+#endif
             std::string all = decode(tok, p.ids);
             expect(all.find(user) != std::string::npos, "media between texts: the user turn reads text, image, text");
             expect(all.find(tool) != std::string::npos, "media between texts: the tool turn holds its image");

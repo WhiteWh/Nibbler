@@ -853,7 +853,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     const bool snap_auto = opt.snapshots < 0;
     if (snap_auto) opt.snapshots = kSnapAuto;   // more below if the KV pool grows and the RAM has room
     stage2g = (opt.stage2 < 0 ? stage2_from_env() : static_cast<unsigned>(opt.stage2)) & (kStageAvailable | kStageDenseA8 | kStageDenseW4);
-    if constexpr (!hc::kTuned) stage2g &= serve_stage2() | kStageKv8;   // other geometries: the forms built for them (kv8: --kv8)
+    if constexpr (!hc::kTuned) stage2g &= serve_stage2() | kStageKv8 | kStageDenseW4;   // other geometries: the forms built for them (kv8: --kv8)
     a8 = (stage2g & kStageDenseA8) != 0;
     w4 = (stage2g & kStageDenseW4) != 0;
     // NIBBLER_HEAD_APPROX=C (src/kern/head README "Approximate head"): the stage-2 head screens with an NVFP4 copy of the
@@ -892,6 +892,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PROMPT_K4X2: {} (0, 1)", e);
         k4x2 = std::string_view(e) == "1";
     }
+    if constexpr (!kern::kMoeA8Ready) k4x2 = false;   // k4x2's routed experts are built for Qwen4's shapes (moe.h)
     if (const char* e = std::getenv("NIBBLER_SCORE_FORM"); e && *e) {
         if (std::string_view(e) != "prompt" && std::string_view(e) != "decode")
             return fail("NIBBLER_SCORE_FORM: {} (prompt, decode)", e);

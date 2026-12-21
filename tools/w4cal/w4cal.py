@@ -328,7 +328,11 @@ def main():
         offsets = []
     opt = {'hess': a.hess, 'eval': a.eval, 'ref': a.ref, 'out': a.out, 'damp': a.damp, 'block': a.block,
            'offsets': offsets, 'gptq': not a.no_gptq, 's2f': a.s2f}
-    layers = [int(x) for x in a.layers.split(',')] if a.layers else list(range(40))
+    if a.layers:
+        layers = [int(x) for x in a.layers.split(',')]
+    else:   # every layer of the model (config.json's num_hidden_layers; Qwen4: 40)
+        cfg = json.load(open(os.path.join(MODEL, 'config.json'), encoding='utf-8'))
+        layers = list(range((cfg.get('text_config') or cfg).get('num_hidden_layers', 40)))
     jobs = []
     for typ in a.types.split(','):
         for l in layers:

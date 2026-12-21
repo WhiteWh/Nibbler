@@ -84,6 +84,46 @@ const char* kDirs[] = {"chat", "score", "copy", "agent"};
 
 }  // namespace
 
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+// Flash-Next has its own chat format: tests/golden/flash_next/cases.json (gen_flash_next.py) holds the prompts the
+// model's chat_template.jinja renders for the Basalt goldens' chat requests and for the format's own cases, with the
+// ids its tokenizer.json gives; the encoder must give the same text and the same ids. (Basalt's replies are Qwen4's
+// output ids, so the reply half of the Qwen4 goldens has no Flash-Next counterpart.)
+void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
+    const double t0 = now_s();
+    Encoder enc(tok);
+    JsonFile f;
+    if (!expect(f.load(repo + "/tests/golden/flash_next/cases.json"), "cannot read tests/golden/flash_next/cases.json "
+                                                                         "(run tests/chat/gen_flash_next.py)"))
+        return;
+    int n = 0, ok = 0, tokens = 0;
+    for (const json::Value& c : f.root().items()) {
+        ++n;
+        const std::string name(c["name"].as_string());
+        Prompt p;
+        std::string error;
+        EncodeOptions eo;
+        eo.want_text = true;
+        const bool encoded = enc.encode(c["request"], p, &error, eo);
+        expect(encoded, "%s: encode failed: %s", name.c_str(), error.c_str());
+        const std::vector<TokenId> want = ids_of(c["prompt"]["token_ids"]);
+        tokens += static_cast<int>(want.size());
+        const bool same = encoded && p.ids == want && p.text == c["prompt"]["text"].as_string();
+        if (!same && encoded) {
+            size_t d = 0;
+            while (d < want.size() && d < p.ids.size() && want[d] == p.ids[d]) ++d;
+            expect(false, "%s: prompt differs at token %zu of %zu (ours %zu tokens)", name.c_str(), d, want.size(),
+                   p.ids.size());
+        }
+        ok += same;
+        bool turns_ok = !p.turns.empty() && p.turns.front().token_begin == 0 && p.turns.back().token_end == p.ids.size();
+        for (size_t i = 1; i < p.turns.size(); ++i) turns_ok = turns_ok && p.turns[i].token_begin == p.turns[i - 1].token_end;
+        expect(turns_ok, "%s: turn offsets", name.c_str());
+    }
+    std::printf("goldens (Flash-Next): %d cases, prompts %d/%d exact (%d tokens) (%.2f s)\n", n, ok, n, tokens,
+                now_s() - t0);
+}
+#else
 void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
     const double t0 = now_s();
     Encoder enc(tok);
@@ -230,5 +270,6 @@ void test_goldens(const text::Tokenizer& tok, const std::string& repo) {
                 files, prompts_ok, files, tokens, segments_ok, segments, outputs_ok, outputs, streams_ok, streams,
                 now_s() - t0);
 }
+#endif
 
 }  // namespace fp4::chat::test

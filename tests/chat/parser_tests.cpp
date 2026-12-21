@@ -218,6 +218,18 @@ void test_parser(const text::Tokenizer& tok) {
         const TokenId think = tok.special_id("<think>");
         const size_t open = static_cast<size_t>(std::find(reply.begin(), reply.end(), think) - reply.begin());
         reply.erase(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(open + 1));
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+        // Flash-Next's generation prompt ends with "<think>\n": the model's reply starts after that newline
+        if (std::string first; !reply.empty() && tok.decode(std::span(reply).first(1), first) && !first.empty() &&
+                               first.front() == '\n') {
+            reply.erase(reply.begin());
+            if (first.size() > 1) {   // the newline merged with what follows: the rest as its own tokens
+                std::vector<TokenId> rest;
+                tok.encode(std::string_view(first).substr(1), rest);
+                reply.insert(reply.begin(), rest.begin(), rest.end());
+            }
+        }
+#endif
         Reply r = run(true, reply);
         ++trips;
         bool ok = r.reasoning == std::string(py::strip(reasoning)) && r.calls.size() == static_cast<size_t>(ncalls) &&
@@ -268,8 +280,13 @@ void test_parser(const text::Tokenizer& tok) {
     const std::string call_ls = "\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n";
     std::vector<Case> cases = {
         {"plain answer", false, ids().t("Hello there.").c("<|im_end|>").v, false, "", "Hello there.", {}, "stop"},
+#ifdef NIBBLER_MODEL_FLASH_NEXT   // "\n</think>\n\n" is the format's separator: neither side keeps it
+        {"thinking then answer", true, ids().t("Hmm.\n").c("</think>").t("\n\nYes.").c("<|im_end|>").v, false, "Hmm.",
+         "Yes.", {}, "stop"},
+#else
         {"thinking then answer", true, ids().t("Hmm.\n").c("</think>").t("\n\nYes.").c("<|im_end|>").v, false, "Hmm.\n",
          "\n\nYes.", {}, "stop"},
+#endif
         {"one call", false, ids().c("<tool_call>").t(call_ls).c("</tool_call>").c("<|im_end|>").v, false, "", "",
          {{"bash", R"({"cmd": "ls"})"}}, "tool_calls"},
         {"text, call, newlines dropped, text", false,
