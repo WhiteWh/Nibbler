@@ -915,6 +915,15 @@ Result<load::LoadPlan> Core::Impl::configure() {
         scratch_share = false;
         share_note = "NIBBLER_SCRATCH_SHARE=0";
     }
+    // Other geometries (hc::kTuned false): apart unless NIBBLER_SCRATCH_SHARE=1. On Qwen3.8-Flash-Next with moe_y,
+    // prompt chunks of 2,048+ rows found NaN in the routed experts' h inside the shared region (from layer 0; not
+    // with separate buffers, nor with cproj moved past the MoE scratch); the cause is not found yet (README "Shared
+    // prompt scratch").
+    if constexpr (!hc::kTuned)
+        if (const char* e = std::getenv("NIBBLER_SCRATCH_SHARE"); scratch_share && !(e && std::string_view(e) == "1")) {
+            scratch_share = false;
+            share_note = "not proven for this model (NIBBLER_SCRATCH_SHARE=1 to try)";
+        }
     if (const char* e = std::getenv("NIBBLER_W4_HESS"); e && *e && scratch_share) {   // hacc reads xb and hs: kept apart
         scratch_share = false;
         share_note = "NIBBLER_W4_HESS";
@@ -4706,9 +4715,10 @@ unsigned stage2_from_env() {
 }
 
 unsigned serve_stage2() {
-    // other geometries: the forms that are not tied to Qwen4's shapes (hc e4m3, the K8 shared expert and the 8-bit
-    // MoE forms are)
-    if constexpr (!hc::kTuned) return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY | kStageHead;
+    // other geometries: the forms built for them (hc e4m3: src/kern/hc generic.cu); the K8 shared expert and the
+    // 8-bit MoE forms are tied to Qwen4's shapes
+    if constexpr (!hc::kTuned)
+        return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY | kStageHead | kStageHc;
     unsigned m = kStageServe;
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;

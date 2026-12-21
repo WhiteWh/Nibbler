@@ -31,7 +31,10 @@ inline constexpr bool kTuned = kRank == 256 && kHidden == 2048;
 // x in [0, 22]. Code times scale is exact in f16 (at most 4 significant bits, 2^-24 .. 57,344), so the products
 // run as f16 x f16 mma on exactly the decoded weights; the activations they meet (xg, lo) are rounded to f16 instead
 // of BF16. The norm gains stay BF16.
-enum class WFmt : int32_t { kBf16 = 0, kE4m3 = 1 };
+// kI8 (stage 2 of the other geometries, generic.cu): int8 codes and one exponent byte x per 32 values, scale
+// 2^(x - 127) (the smallest with max |w| <= 127 scale), codes round to nearest even; |code| <= 127, so code times scale
+// is exact in BF16. generic.cu's convert_e4m3() writes this format (in generic.cu's tiled layout).
+enum class WFmt : int32_t { kBf16 = 0, kE4m3 = 1, kI8 = 2 };
 
 // One module as stored in the checkpoint (BF16 bits), device pointers.
 struct Module {

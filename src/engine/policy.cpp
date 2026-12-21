@@ -21,11 +21,11 @@ struct Point {
 };
 constexpr Point kRoundQwen4[] = {{1, 20.4},  {2, 22.3},  {3, 23.4},  {4, 24.0},  {5, 24.6},  {6, 25.9},
                                 {7, 26.8},  {8, 27.9},  {12, 30.5}, {16, 32.4}, {24, 40.9}, {32, 41.3}};
-// Flash-Next (forward_tests speed 7, 2026-12-20, stage 2 gdn + attn_q/k/o + head + moe_y; W = 4 from its keep-1
-// time): a row costs about 3 ms, 2.5x Qwen4's (512 experts top-10: each row brings about 4 new experts per layer,
-// 2.8 MB each, into the round).
-constexpr Point kRoundFlashNext[] = {{1, 44.9},  {2, 48.7},  {3, 51.8},  {4, 55.9},  {5, 59.1},  {6, 61.7},
-                                    {7, 63.3},  {8, 66.1},  {12, 75.5}, {16, 85.3}, {24, 98.0}, {32, 108.7}};
+// Flash-Next (forward_tests speed 7 with NIBBLER_STAGE2=gdn,attn_q,attn_k,attn_o,moe_y,head,hc, the serving set;
+// 2026-12-21, median of 3 runs): a row costs about 3-4 ms, against about 1 ms on Qwen4. With 512 experts and top-10,
+// each row brings about 4 new experts per layer into the round, at 2.8 MB each.
+constexpr Point kRoundFlashNext[] = {{1, 29.4},  {2, 33.3},  {3, 37.3},  {4, 41.2},  {5, 44.7},  {6, 47.1},
+                                    {7, 49.0},  {8, 51.9},  {12, 62.1}, {16, 71.9}, {24, 86.7}, {32, 98.8}};
 constexpr const Point (&kRound)[12] = std::is_same_v<geom::G, geom::FlashNext> ? kRoundFlashNext : kRoundQwen4;
 constexpr double kDrafterMs = 2.0;
 // Wide copy rounds: ms over the 32-row round of a 64- / 128-row bucket (RoundCost::ms; README "Wide copy rounds":

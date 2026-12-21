@@ -1229,6 +1229,14 @@ and the identity set passed in 09588c7.
 
 ### Shared prompt scratch (2026-12-16, built in 09588c7; 1,137 MiB less at 16K chunks, same bits)
 
+**Other geometries (2026-12-21): off by default.** `NIBBLER_SCRATCH_SHARE=1` turns it on. The failure was found on
+Qwen3.8-Flash-Next with moe_y, in prompt chunks of 2,048 and more rows:
+- The routed experts' h held NaN from layer 0 on, and a routing kernel then read out of bounds.
+- With f32 y it did not crash, but it scored differently: the gate's stage-1 reference taken with the region was
+  far off its separate-buffer twin.
+- Separate buffers and `cproj` moved past the MoE scratch were both clean.
+- The cause is not found yet. Unwritten h slots are never read (h poisoned before the MoE: no NaN reaches y).
+
 Chunk buffers that are never live at the same time now share one region, `prompt: shared scratch` in the start
 report's budget (research note basalt-0.8-pipeline 4.5). Only addresses change, so the bits stay the same. A layer
 in `record_chunk` passes through five phases in stream order. Every kernel touches activations only after its PDL

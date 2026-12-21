@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
     engine::CoreOptions o;
     o.slots = 1;
     o.max_context = static_cast<int>((longest + 255) / 256 * 256);
-    o.kv_gib = 0.5;
+    o.kv_gib = 2.0;   // larger models need the room for the expert relayout scratch (tests/forward speed too)
     o.drafter = false;
     o.verbose = false;
     o.score = true;

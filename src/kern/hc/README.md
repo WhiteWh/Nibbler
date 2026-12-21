@@ -517,3 +517,58 @@ What is left (per sub-chunk at level 2: prep2 19.8, down 26.3, lo 3.0, up 25.5 u
 of launch and tail under nsys): prep2's row loads (48 KB per row in 1.6 us, 30 GB/s per SM) run at the rate lab/l2req
 measured for loads next to stores; a bulk copy (TMA, pieces of 4 KB) would not move the bytes faster but would let
 the warps compute meanwhile. down's load issue and waits (about 9-12 us) are the same case. Neither was built.
+
+## Other geometries: generic.cu, stage 1 and int8 (Qwen3.8-Flash-Next: hidden 2560, rank 320)
+
+`hc.cu`, `window.cu`, `chunk.cu` and `e4m3.cu` are cut for Qwen4 (`hc.h` kTuned). Other models build `generic.cu`:
+the same API on plain kernels.
+
+- **Stage 1 (BF16).** Per read: a norm kernel per row, the down and up products on the engine's BF16 products
+  (src/kern/prod), lo and a mix kernel. All paths (read, read_window, read_chunk) give a row the same bits.
+- **Stage 2 (`kStageHc`, `WFmt::kI8`).** int8 codes and one exponent byte x per 32 values. The scale is
+  2^(x - 127), the smallest with max |w| <= 127 · scale, and codes round to nearest even. A code times the scale is
+  exact in BF16. `convert_e4m3()` writes this format here.
+  - Why not E4M3: the E4M3 form of e4m3.cu (3 mantissa bits) failed the gate on Flash-Next on its own. Safe steps
+    lost were 0.71 % against a bound of 0.5 %. int8 has the same bytes and 3-4x less error.
+  - Layout: down and up are tiled, so that a warp whose lane l owns row 32t + l reads 512 contiguous bytes per
+    16-byte load:
+    - codes `[M/32][K/16][32][16]`;
+    - then the exponents `[M/32][Gp/4][32][4]`, where Gp is K/32 rounded up to 4.
+
+    inject keeps the flat order: codes, then one exponent per 32.
+- **Windows (up to 32 rows).** Four kernels:
+  1. **fold**: one CTA per row and 512-value slice. It stores the fold or embedding into R and writes the slice's
+     partial sums of x² and of inject·x(1 + gain).
+  2. **down**: split into K runs of 512, by 64-output blocks (100 CTAs). x = bf16(R · s · (1 + gain)) is staged per
+     CTA, and the stream scale s comes from fold's partials.
+  3. **lo**: adds the runs in order and gives silu(z/4) in f32. It also writes the stream scales and the injection
+     weights.
+  4. **up + mix**: a CTA takes 32 values of d and the four streams' up rows.
+
+  The weights are loaded before the PDL wait. Each sum has a fixed order per row, so a row's bits do not depend on
+  the rows beside it. This is checked with 3 rows against 8, and with the drafter against without it, on 5 prompts.
+- **Prompt chunks above 32 rows.** The three matrices are decoded into BF16 scratch (exact; the decode kernels wait
+  for the read before them), and the stage-1 kernels run on it. These rows differ from the windows' rows in the last
+  places (mixed: 7e-5 relative RMS).
+
+**Speed.** Microbenchmark: 97 different modules, a graph of 97 `read_window`, best of 20. Times are µs per read.
+
+| ncap / live rows | 1/1 | 4/4 | 8/8 | 16/16 | 32/32 | 32/8 |
+| --- | --- | --- | --- | --- | --- | --- |
+| BF16 | 74 | 75 | 75 | 77 | 82 | 72 |
+| int8 | 32 | 32 | 39 | 60 | 97 | 47 |
+
+From 16 rows up, the scalar FMAs are what bounds the time; mma would fix that. The engine's decode windows mostly
+run with ncap 8.
+
+**Engine, Qwen3.8-Flash-Next.** `forward_tests speed 7`, serving set, median of 3 runs. The round with W = 1 went
+from 34.2 to 29.4 ms, and with W = 8 from 57.9 to 51.9 ms. Decode without the drafter is +9-14 % in tok/s.
+
+**Quality.** Gate (2), free routing, on Flash-Next's own stage-1 reference:
+
+| Candidate | Safe steps lost | Δ NLL output, 95 % | Result |
+| --- | --- | --- | --- |
+| hc alone | 9 of 2,536 | +0.0067 | pass |
+| serving set + hc, cumulative | 18 of 2,536 | +0.0118 | pass |
+
+Forced routing (gate (1)) needs expert ids above 255: not run.
