@@ -51,7 +51,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int kH = 2048, kK = engine::kScoreTop, kE = engine::kLayers * 8;
+constexpr int kH = geom::G::hidden, kK = engine::kScoreTop, kE = engine::kLayers * geom::G::top_k;
 constexpr int32_t kImStart = 248045, kImEnd = 248046, kVisionStart = 248053, kVisionEnd = 248054;
 
 double since_s(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
@@ -107,7 +107,12 @@ struct DeviceRows {
     }
 };
 
+// Flash-Next keeps its own fixtures (its rows are 2560 wide) in fixtures/flash_next/.
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+std::string fixture_path(const char* name) { return std::string(FP4_REPO_DIR) + "/tests/forward/fixtures/flash_next/" + name; }
+#else
 std::string fixture_path(const char* name) { return std::string(FP4_REPO_DIR) + "/tests/forward/fixtures/" + name; }
+#endif
 
 std::unique_ptr<engine::Core> open_core(const Args& a, engine::CoreOptions o) {
     o.model_dir = a.model_dir;

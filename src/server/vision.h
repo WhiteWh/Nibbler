@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/chat/chat.h"
+#include "src/model/geometry.h"
 #include "src/chat/media.h"
 #include "src/gpu/result.h"
 #include "src/json/json.h"
@@ -25,7 +26,7 @@
 
 namespace fp4::server {
 
-inline constexpr int kVisionWidth = 2048;   // BF16 values in one tower row (the LM's hidden size)
+inline constexpr int kVisionWidth = geom::G::hidden;   // BF16 values in one tower row (the LM's hidden size)
 
 struct VisionConfig {
     bool enabled = true;                    // --no-vision: no tower, today's memory and behaviour

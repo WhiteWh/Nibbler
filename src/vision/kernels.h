@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/geometry.h"
+
 namespace fp4::vision {
 
 inline constexpr int kHidden = 1152;       // width of the tower
@@ -20,7 +22,7 @@ inline constexpr int kTemporal = 2;        // frames per patch
 inline constexpr int kMerge = 2;           // 2 x 2 patches -> one LM token
 inline constexpr int kRow = 3 * kTemporal * kPatch * kPatch;   // 1536 values per patch row
 inline constexpr int kMergedWidth = kHidden * kMerge * kMerge; // 4608
-inline constexpr int kOut = 2048;          // LM width
+inline constexpr int kOut = geom::G::hidden;   // LM width: 2048 (Qwen4), 2560 (Flash-Next); the tower is the same
 inline constexpr int kSide = 48;           // learned position grid 48 x 48
 inline constexpr int kRopePairs = kHeadDim / 2;                 // 36 rotated pairs per head
 inline constexpr int kAttnRows = 128;      // queries per attention CTA (8 warps x 16)
