@@ -1,4 +1,4 @@
-<h1><img src="docs/readme/mark.svg" height="26" alt=""> Nibbler</h1>
+<h1><img src="docs/readme/mark.svg" height="26" alt=""> Nibbler for Qwen4-35B-A3B-NVFP4</h1>
 
 **Streams 4-bit weights at memory speed.**
 
