@@ -400,14 +400,16 @@ __global__ void hash_kernel(const uint32_t* p, size_t words, uint64_t salt, unsi
 
 // One CTA per ring cell: cells whose tag lies in [lo, hi) add their 5 layers' keys and values and the tag.
 __global__ void hash_ring_kernel(const uint32_t* kv, const int32_t* tag, int ring, int lo, int hi, unsigned long long* acc) {
-    constexpr int kCells = 2064, kCellWords = 256;   // 2 x 2 x 128 BF16 per layer and cell
+    // K and V of every kv head, BF16, per layer and cell (2 x 2 x 128 for Qwen4's drafter, 2 x 8 x 128 Flash-Next's)
+    constexpr int kCells = kern::kDraftRingCells, kCellWords = 2 * kern::kDraftKvHeads * kern::kDraftHeadDim * 2 / 4;
+    constexpr int kL = kern::kDraftLayers;
     const int cell = blockIdx.x;
     const int t = tag[static_cast<size_t>(ring) * kCells + cell];
     if (t < lo || t >= hi) return;
     unsigned long long h = 0;
-    for (int i = threadIdx.x; i < 5 * kCellWords; i += blockDim.x) {
+    for (int i = threadIdx.x; i < kL * kCellWords; i += blockDim.x) {
         const int l = i / kCellWords, w = i % kCellWords;
-        const uint32_t v = kv[((static_cast<size_t>(ring) * 5 + l) * kCells + cell) * kCellWords + w];
+        const uint32_t v = kv[((static_cast<size_t>(ring) * kL + l) * kCells + cell) * kCellWords + w];
         const unsigned long long salt = (static_cast<unsigned long long>(t) << 20) | static_cast<unsigned long long>(i);
         h += mix64(salt * 0x9E3779B97F4A7C15ull ^ (static_cast<unsigned long long>(v) << 17 | v));
     }

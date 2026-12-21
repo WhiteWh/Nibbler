@@ -469,6 +469,14 @@ int run_think(std::vector<std::string> args);         // think_tests.cpp
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     const std::vector<std::string> rest(argv + (argc > 1 ? 2 : 1), argv + argc);
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+    // ref, golden and greedy compare with Qwen4's references (Basalt's logits and replies, tests/forward/ref); this
+    // model's accuracy is gated against its own BF16-form reference instead (tests/gate, tools/gate/compare.py)
+    if (mode == "ref" || mode == "golden" || mode == "greedy") {
+        std::printf("%s: Qwen4's references, not this model's (Flash-Next: tests/gate)\nRESULT SKIP\n", mode.c_str());
+        return 0;
+    }
+#endif
     if (mode == "ref") return run_ref();
     if (mode == "golden") return run_golden(rest);
     if (mode == "greedy") return run_greedy();

@@ -252,6 +252,15 @@ constexpr uint64_t kSharedLayers = (1ull << 20) - 1;
 // files for every dense_w4 matrix (CoreOptions::w4_file; either one is accepted) and the matrix types the gate keeps
 // K8 / BF16 (tests/gate, src/kern/prod README "W4 defaults"). Both files pass the gate with this skip list.
 struct W4Known { const char* sha; const char* what; };
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+constexpr W4Known kW4Known[] = {
+    // Flash-Next, fitted 2026-12-21 on publishable text only (tools/w4cal corpus v1 without generated text: Python
+    // stdlib and pydoc, Nibbler's code and docs; 520K tokens), GDN and attention matrices (the shared expert stays BF16)
+    {"e48204b1ec4fc5cadb1a3c21ab7b01b3b699c045141fbded7cf32442aa4d13ac", "Flash-Next public text 2026-12-21"},
+};
+// the gate's choice on Flash-Next: every matrix the file holds (Qwen4's list costs it accuracy)
+constexpr const char* kW4DefaultSkip = "";
+#else
 constexpr W4Known kW4Known[] = {
     // fitted 2026-12-09 on a corpus that is not published; this machine's file, the fastest on new code
     {"41af76fd3ac89f615076513b78aaef3896560e353fb019b520fde64052456bf3", "own corpus 2026-12-09"},
@@ -262,6 +271,7 @@ constexpr W4Known kW4Known[] = {
     {"7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b", "public text v3 2026-12-20"},
 };
 constexpr const char* kW4DefaultSkip = "gdn_out,shared,attn_o@11,attn_o@15,attn_o@19";
+#endif
 
 // The auto KV pool and the auto snapshot pool: memplan.h (kKvAuto*, kSnapAuto*), sized in configure().
 
@@ -1033,7 +1043,12 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.pinned_host = host_gib * kGiB;
     ask.host_plain = opt.ngram_ssd ? static_cast<double>(opt.ngram_cache_mib) * 1048576.0 : 0.0;   // the page cache
     ask.snapshot_bytes = static_cast<double>(snap_bytes);
-    ask.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : 0.0;
+    // the expert re-layout borrows the pool for one layer's experts (433 MiB for Qwen4, 1.5 GB for Flash-Next): a
+    // smaller kv_gib is raised to that (the pool's pages are used afterwards as usual)
+    const double relayout_b = static_cast<double>(kern::kMoeExperts) *
+                              (kern::kMoeGuCodeBytes + kern::kMoeDnCodeBytes + kern::kMoeGuScaleBytes + kern::kMoeDnScaleBytes);
+    const double relayout_gib = relayout_b / kGiB * kv_page_cost / page_b + 0.01;
+    ask.kv_gib = opt.kv_gib > 0 ? std::max(opt.kv_gib, relayout_gib) : 0.0;
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
     if (opt.kv_auto_max > 0) ask.kv_auto_max = opt.kv_auto_max;
     if (opt.snapshots_auto_max > 0) ask.snapshots_auto_max = opt.snapshots_auto_max;
@@ -1047,8 +1062,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     kv_pages = pool.kv_pages;
     planned = true;
     if (!pool.ok) return plan;
-    if (static_cast<double>(kv_pages) * page_b < 433.0 * 1024 * 1024)
-        return fail("kv_gib {} is too small (the expert re-layout borrows 433 MiB of the pool)", opt.kv_gib);
+    if (static_cast<double>(kv_pages) * page_b < relayout_b)
+        return fail("kv_gib {} is too small (the expert re-layout borrows {:.0f} MiB of the pool)", opt.kv_gib,
+                    relayout_b / 1048576.0);
     FP4_TRY(layout(true, &block_mine));   // the block with the pool
     engine_device = static_cast<double>(block_mine) + static_cast<double>(16ull << 20);
     return plan;
@@ -2719,8 +2735,8 @@ Result<void> Core::Impl::convert_stage2() {
         };
         for (const GdnLayer& g : gdn) {
             if (has("gdn.ab")) {
-                FP4_TRY(fake(g.a.w, 0, 32, kH));
-                FP4_TRY(fake(g.b.w, 0, 32, kH));
+                FP4_TRY(fake(g.a.w, 0, kVH, kH));
+                FP4_TRY(fake(g.b.w, 0, kVH, kH));
             }
             if (has("gdn.qkvz")) {
                 FP4_TRY(fake(g.qkv.w, 0, gdn::kQkv, kH));
@@ -2776,8 +2792,8 @@ Result<void> Core::Impl::convert_stage2() {
                     const std::string na = lname(l, "linear_attn.in_proj_a"), nb = lname(l, "linear_attn.in_proj_b");
                     const bool ab = w4_index && w4_index->find(na + ".weight") && w4_index->find(nb + ".weight");
                     std::vector<W4Part> parts;
-                    if (ab) parts = {{na, 32}, {nb, 32}};
-                    else parts = {{"", 64}};
+                    if (ab) parts = {{na, kVH}, {nb, kVH}};
+                    else parts = {{"", 2 * kVH}};
                     parts.push_back({lname(l, "linear_attn.in_proj_qkv"), gdn::kQkv});
                     parts.push_back({lname(l, "linear_attn.in_proj_z"), gdn::kValue});
                     if (prompt_k8) FP4_TRY(both(g.in, &g.in, &g.in8, parts));   // in8: prompt chunks only
@@ -4780,7 +4796,7 @@ unsigned serve_stage2() {
     // other geometries: the forms built for them (hc e4m3: src/kern/hc generic.cu); the K8 shared expert and the
     // 8-bit MoE forms are tied to Qwen4's shapes
     if constexpr (!hc::kTuned)
-        return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY | kStageHead | kStageHc;
+        return kStageGdn | kStageAttnQ | kStageAttnK | kStageAttnO | kStageMoeY | kStageHead | kStageHc | kStageDenseW4;
     unsigned m = kStageServe;
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;
