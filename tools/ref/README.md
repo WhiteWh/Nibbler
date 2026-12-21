@@ -106,13 +106,13 @@ Checkpoints, both with `forward_ref.Checkpoint`'s interface (`dir`, `t`, `raw`, 
 - `LocalCheckpoint(dir)`: the table from the safetensors headers of the folder's files (no tsv), memory maps.
 - `HFCheckpoint(repo, revision)`: the commit is pinned from the Hugging Face API; the table from the remote headers
   (HTTP Range); each tensor fetched on first use and cached one file per tensor under
-  `/srv/ai/models/hf/fn-oracle-cache/<repo>/<commit>/`; neighbouring tensors in one request, big ones over 8
+  `$NIBBLER_REF_CACHE/<repo>/<commit>/` (default `~/.cache/nibbler-ref`); neighbouring tensors in one request, big ones over 8
   connections, the next layer fetched while this one computes. The token embedding and the 128 n-gram shards are
   read row by row. Above 25 GB the oldest routed experts are evicted.
 
 | Command | What | Time on this machine |
 | --- | --- | --- |
-| `compare --model-dir /srv/ai/models/hf/nibbler-qwen4 IDS` | `forward_ref.Model` and this one on a local Qwen4 checkpoint: logits and final h bitwise equal, top-10 equal; exit 0/1 | 19 ids: 29 s + 14 s |
+| `compare --model-dir <Qwen4 checkpoint> IDS` | `forward_ref.Model` and this one on a local Qwen4 checkpoint: logits and final h bitwise equal, top-10 equal; exit 0/1 | 19 ids: 29 s + 14 s |
 | `run --text "..." [--text "..."]` | Flash-Next from Hugging Face: top-10 next tokens per prompt, bytes downloaded | cold: 20 min, 20.7 GB for 19 rows; warm: 50 s for 5 rows |
 | `run --model-dir DIR IDS` | the same on a local checkpoint | |
 

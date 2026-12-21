@@ -352,7 +352,12 @@ int run_drafted(std::vector<std::string> args) {
         while (same < off.tokens.size() && same < on.tokens.size() && off.tokens[same] == on.tokens[same]) ++same;
         const bool equal = off.tokens == on.tokens && off.finish == on.finish;
         std::string prefix;
-        if (c.temperature == 0 && g.name.starts_with("copy/") && g.greedy_prefix > 0) {
+#ifdef NIBBLER_MODEL_FLASH_NEXT
+        constexpr bool qwen4_refs = false;   // the goldens' greedy text is Qwen4's
+#else
+        constexpr bool qwen4_refs = true;
+#endif
+        if (qwen4_refs && c.temperature == 0 && g.name.starts_with("copy/") && g.greedy_prefix > 0) {
             int run = 0;
             while (run < g.greedy_prefix && run < static_cast<int>(on.tokens.size()) &&
                    on.tokens[static_cast<size_t>(run)] == g.output[static_cast<size_t>(run)])

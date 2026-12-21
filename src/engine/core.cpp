@@ -920,6 +920,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         r16_asked = e && std::string_view(e) == "1";
     }
     prompt_r16 = prompt_k8 && r16_asked;
+    if constexpr (!hc::kTuned) prompt_r16 = false;   // hc's generic read (other geometries) has no R16 / hc2 forms
     if (opt.prompt_hc2 >= 0) hc2_asked = opt.prompt_hc2 > 0 ? hc::kHc2Level : 0;
     else if (const char* e = std::getenv("NIBBLER_PROMPT_HC2"); e && *e) {
         const int lvl = std::atoi(e);
@@ -2219,7 +2220,8 @@ Result<void> Core::Impl::map_ngram(int l, float* scale) {
     if (!pageable) return fail("the mapped n-gram table needs a GPU that reads pageable memory");
     const model::TensorIndex& idx = w->plan().main;
     uint32_t file = UINT32_MAX;
-    uint64_t lo = UINT64_MAX, hi = 0, off[ple::kShards];
+    uint64_t lo = UINT64_MAX, hi = 0;
+    [[maybe_unused]] uint64_t off[ple::kShards];   // ple::kSharded builds only (Gather::shard_off)
     for (int k = 0; k < ple::kShards; ++k) {
         const model::TensorInfo* t = idx.find(lname(l, std::format("ple.ple_embedding.ngram_embedding.shard_{}.weight", k)));
         if (!t || t->bytes != ple::kShardRows * ple::kRowBytes) return fail("n-gram shard {} missing or not {} bytes", k, ple::kShardRows * ple::kRowBytes);

@@ -10,7 +10,7 @@ Checkpoints (duck interface of forward_ref.Checkpoint: dir, t, raw(name), w(name
   LocalCheckpoint(dir)          tensor table from the safetensors headers of a local folder (no tsv), memory maps
   HFCheckpoint(repo, revision)  tensor table from the remote safetensors headers (HTTP Range), tensors fetched on
                                 first use with HTTP Range and kept one file per tensor under
-                                /srv/ai/models/hf/fn-oracle-cache/<repo>/<commit>/ (cap 25 GB, routed experts evicted
+                                $NIBBLER_REF_CACHE (~/.cache/nibbler-ref)/<repo>/<commit>/ (cap 25 GB, routed experts evicted
                                 first); the token embedding and the 128 n-gram shards are read row by row.
 
     python -I tools/ref/forward_ref_fn.py compare --model-dir DIR 760,6511,314,9338,369
@@ -63,8 +63,8 @@ f32, f64 = np.float32, np.float64
 P = fr.P                                           # "model.language_model."; tensor names are the same in both models
 
 DEFAULT_REPO = "nvidia/Qwen3.8-Flash-Next-NVFP4"
-CACHE = Path("/srv/ai/models/hf/fn-oracle-cache")
-QWEN4_DIR = Path("/srv/ai/models/hf/nibbler-qwen4")    # tiktoken.model + tokenizer_config.json for --text
+CACHE = Path(os.environ.get("NIBBLER_REF_CACHE", Path.home() / ".cache" / "nibbler-ref"))   # per-tensor cache
+QWEN4_DIR = Path(os.environ.get("NIBBLER_REF_TOKENIZER_DIR", "qwen4-nvfp4"))   # tiktoken.model + tokenizer_config.json for --text
 UA = "python-urllib"
 ROWS = (P + "embed_tokens.weight", P + "layers.1.ple.ple_embedding.ngram_embedding.shard_")   # read row by row
 

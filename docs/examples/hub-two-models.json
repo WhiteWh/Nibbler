@@ -1,0 +1,16 @@
+{
+  "listen": "127.0.0.1", "port": 8018, "default": "qwen4-35b-a3b",
+  "preload": true, "start_timeout_s": 900, "stop_timeout_s": 30, "idle_unload_s": 0,
+  "models": [
+    {"id": "qwen4-35b-a3b", "aliases": ["qwen4"], "port": 18101, "log": "/var/log/nibbler/qwen4.log",
+     "exe": "/opt/nibbler/bin/nibbler",
+     "args": ["--host", "127.0.0.1", "--port", "18101", "--alias", "qwen4-35b-a3b", "--models", "/opt/nibbler/models",
+              "--ctx", "524288", "--slots", "8"]},
+    {"id": "qwen3.8-flash-next", "aliases": ["flash-next"], "port": 18102, "log": "/var/log/nibbler/flash-next.log",
+     "exe": "/opt/nibbler/bin-flash-next/nibbler",
+     "args": ["--host", "127.0.0.1", "--port", "18102", "--alias", "qwen3.8-flash-next",
+              "--model-dir", "/opt/models/Qwen3.8-Flash-Next-NVFP4", "--drafter-dir", "/opt/models/Qwen3.8-Flash-Next-DFlash2",
+              "--w4-file", "/opt/models/flash-next-w4/dense-nvfp4.safetensors", "--no-vision", "--ctx", "524288", "--slots", "3",
+              "--kv-gib", "22", "--snapshots", "8"]}
+  ]
+}

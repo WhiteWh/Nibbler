@@ -69,7 +69,7 @@ else()
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endif()
 # The model the engine is compiled for (src/model/geometry.h). OFF: Qwen4-35B-A3B.
-option(NIBBLER_MODEL_FLASH_NEXT "Compile for Qwen3.8-Flash-Next (port in progress, docs/port-flash-next.md)" OFF)
+option(NIBBLER_MODEL_FLASH_NEXT "Compile for Qwen3.8-Flash-Next instead of Qwen4-35B-A3B (docs/flash-next.md)" OFF)
 if(NIBBLER_MODEL_FLASH_NEXT)
     add_compile_definitions(NIBBLER_MODEL_FLASH_NEXT)
 endif()
