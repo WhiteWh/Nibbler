@@ -339,3 +339,20 @@ an agent's helper sees.
   as fast as llama.cpp, which cannot hold a 1M-token prompt here.
 - **Requests at once:** Nibbler writes the most at every count, 572 tok/s with 8 against Basalt's 481 and llama.cpp's
   134.
+
+## Qwen3.8-Flash-Next on the DGX Spark design (GB10, 128 GB, Linux)
+
+The server built with `-DNIBBLER_MODEL_FLASH_NEXT=ON`, with the dense_w4 side file, against a llama.cpp-based server
+with a Q5 GGUF of the same model on the same machine. One request, greedy, thinking off, 300 tokens, tokens a second:
+
+| Prompt | Nibbler | llama.cpp-based, Q5 |
+| --- | --- | --- |
+| a Python function | 130 | 43-56 |
+| why the sky is blue | 82 | 45 |
+| 17 x 23 | 103 | 45 |
+| a short story | 57 | 34-39 |
+| the causes of World War I | 72 | 41-43 |
+
+Three agents with 504K-token conversations each (3 x 512K slots, `--kv-gib 22`): 80 tok/s with one writing, 126 tok/s
+in total with all three writing; prompt reading about 2,000 tok/s at 500K. The gate, the side file and the memory
+plan are in [docs/flash-next.md](docs/flash-next.md).
