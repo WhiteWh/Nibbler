@@ -143,6 +143,11 @@ void usage() {
         "  --model-dir DIR        checkpoint folder (overrides the one in --models; the fake engine reads the tokenizer)\n"
         "  --drafter-dir DIR      DFlash 2 drafter folder (overrides the one in --models)\n"
         "  --w4-file FILE         dense_w4 side file (overrides the one in --models; NIBBLER_W4_FILE overrides this)\n"
+        "  --no-w4                dense_w4 off on purpose: the side file is not read (it may be absent), the dense\n"
+        "                         matrices run in 8-bit from the checkpoint (with the file writing was 13-20 %% faster,\n"
+        "                         2026-12-09), and the 8-bit prompt path's options (--prompt-r16 .. --prompt-a16) have\n"
+        "                         nothing to act on. Wins over --w4-file and NIBBLER_W4_FILE (default: the side file is\n"
+        "                         used when present)\n"
         "  --api-key KEY          require this key on every route but /health\n"
         "  --ctx N                context (524288)\n"
         "  --slots N              requests at once (8)\n"
@@ -152,18 +157,18 @@ void usage() {
         "                         why and which GPU share would) and end: no GPU work, the model is not loaded\n"
         "  --prompt-chunk N       largest prompt chunk: 8192 (default) or 16384 (long prompts read in half as many\n"
         "                         chunks, maybe 1-2 %% faster, ~1.2 GB more GPU memory taken from the conversation cache)\n"
-        "  --kv8                  the conversation cache as 8-bit codes: long prompts read faster and twice the context\n"
-        "                         fits; writing speed about the same (default: 16-bit)\n"
+        "  --kv8                  the conversation cache as 8-bit codes: long prompts read faster and 1.86x the\n"
+        "                         context fits; writing speed about the same (default: on; --no-kv8 keeps it 16-bit)\n"
         "  --prompt-r16           prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) keep\n"
         "                         the model's inner streams in 16-bit while they are read: reads them ~5 %% faster,\n"
-        "                         changes the numbers slightly (default: 32-bit)\n"
+        "                         changes the numbers slightly (default: on; --no-prompt-r16 keeps them in 32-bit)\n"
         "  --prompt-hc2           with --prompt-r16: those prompts' hyper-connection reads run the faster kernels\n"
         "                         (the fold once, cheaper gates): reads them a few %% faster, changes the numbers in\n"
-        "                         the last bits (default: off)\n"
+        "                         the last bits (default: on; --no-prompt-hc2 off)\n"
         "  --prompt-gdnc          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
         "                         the GDN scan in chunked form on tensor cores (16 tokens at a time, 16-bit operands):\n"
-        "                         reads them ~4-5 %% faster, changes the numbers slightly (default: the exact\n"
-        "                         token-by-token scan)\n"
+        "                         reads them ~4-5 %% faster, changes the numbers slightly (default: on;\n"
+        "                         --no-prompt-gdnc runs the exact token-by-token scan)\n"
         "  --prompt-k4x2          prompts read on the 8-bit path (4,096 tokens and more, see --prompt-k8-min) run\n"
         "                         the routed experts' inputs as two 4-bit terms each (both products on the 4-bit\n"
         "                         tensor rate, the weights as stored): reads them faster, closer to 16-bit than\n"
@@ -172,20 +177,22 @@ void usage() {
         "                         up to 0.4.1 did by default\n"
         "  --prompt-a16           with --kv8: prompts read on the 8-bit path (4,096 tokens and more, see\n"
         "                         --prompt-k8-min) run their attention with 16-bit q and weights (one tensor-core\n"
-        "                         product instead of two): changes the numbers slightly (default: off)\n"
+        "                         product instead of two): changes the numbers slightly (default: on, acting only\n"
+        "                         with --kv8, itself on by default; --no-prompt-a16 off)\n"
         "  --prompt-k8-min N      prompts of N tokens and more are read on the 8-bit path (default 4096; 0: every\n"
         "                         prompt). 0 read the writing tests' ~1K-token prompts 13-21 %% faster with writing\n"
-        "                         speed about the same (2026-12-16); --prompt-r16, --prompt-gdnc and\n"
-        "                         --prompt-k4x2 follow it\n"
+        "                         speed about the same (2026-12-16); --prompt-r16, --prompt-hc2, --prompt-gdnc,\n"
+        "                         --prompt-k4x2 and --prompt-a16 follow it\n"
         "  --copy-wide N          after a confirmed copy from the prompt, a round of one request may verify up to\n"
-        "                         N rows (0 off, 64, 128; default off): with 128 rewrites and edits 8-61 %% faster,\n"
+        "                         N rows (0 off, 64, 128; default 128): with 128 rewrites and edits 8-61 %% faster,\n"
         "                         new code, tests and thinking unchanged (2026-12-17); greedy output the same,\n"
         "                         sampled output distributed the same; +0.6 GB GPU memory\n"
         "  --snap-stride N        long prompts also keep a snapshot every N tokens (whole prompt chunks) and where\n"
         "                         they leave the cached prefix: a new conversation about the same long document\n"
         "                         resumes near its end (104K-token document, new question: 15.5 s -> 0.9 s, a third\n"
-        "                         question 0.03 s); 0 off (default); reads give the same tokens on and off (a\n"
-        "                         resumed read rounds like any cache hit); no extra GPU memory\n"
+        "                         question 0.03 s); default 8192, 0 off; reads give the same tokens on and off (a\n"
+        "                         resumed read rounds like any cache hit); no extra GPU memory, the automatic\n"
+        "                         snapshot pool takes half as many entries again\n"
         "  --prompt-slice-ms N    while other requests write, a prompt read goes on for up to N ms between two of\n"
         "                         their rounds (0, the default: one part of a prompt chunk, ~0.06 s, per round). For\n"
         "                         many agents with long prompts: 600 brings their first tokens sooner, the writers\n"
@@ -198,7 +205,8 @@ void usage() {
         "                         (~49K without) plus 74 MB per snapshot, up to 4 per conversation\n"
         "  --qsa-key16            writing picks the attended groups from a 16-bit copy of the index keys (the same\n"
         "                         groups, the same tokens): +4 %% at 128K tokens, +16 %% at 512K, +30 %% at 1M; the copy\n"
-        "                         takes 660 bytes per token inside --kv-gib (5 %% fewer tokens fit; default off)\n"
+        "                         takes 660 bytes per token inside --kv-gib (5 %% fewer tokens fit; default on;\n"
+        "                         --no-qsa-key16 off)\n"
         "  --tables-gpu           experimental, for machines with 64 GB: the model's lookup tables (embedding, n-gram\n"
         "                         table, drafter codebooks, 20.3 GiB) go into the GPU's memory share instead of pinned " FP4_HOST_RAM "\n"
         "                         (Windows lets the GPU map only part of its RAM, about half on a 64 GB machine). The\n"
@@ -209,6 +217,10 @@ void usage() {
         "                         in ~60 ms instead of reading the whole conversation again (47K tokens: 6.3 s). auto\n"
         "                         (default): 32, or 64 when the GPU share and the RAM have room, fewer when short; 0:\n"
         "                         none, every turn reads its whole prompt again. Wins over NIBBLER_SNAPSHOTS\n"
+        "  --ngram-ssd            keep the 19 GiB n-gram table on the SSD instead of pinned " FP4_HOST_RAM " or, with\n"
+        "                         --tables-gpu, the GPU share: a page cache holds the rows in use (the same tokens;\n"
+        "                         default off)\n"
+        "  --ngram-cache-mib N    with --ngram-ssd: the page cache in MiB (default 1024)\n"
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
@@ -248,20 +260,25 @@ int main(int argc, char** argv) {
     bool plan = false;   // --plan
     double kv_gib = 0;   // --kv-gib: 0 = auto
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
-    bool kv8 = false;       // --kv8
-    bool prompt_r16 = false;   // --prompt-r16
-    bool prompt_hc2 = false;   // --prompt-hc2
-    bool prompt_gdnc = false;   // --prompt-gdnc
+    int kv8 = -1;           // --kv8, --no-kv8
+    bool no_w4 = false;     // --no-w4
+    // The on/off options below: 1 the flag, 0 its --no- form, -1 the server's default (on since 2026-12-20, unless the
+    // option's environment variable is set: engine.cpp core_options)
+    int prompt_r16 = -1;        // --prompt-r16, --no-prompt-r16
+    int prompt_hc2 = -1;        // --prompt-hc2, --no-prompt-hc2
+    int prompt_gdnc = -1;       // --prompt-gdnc, --no-prompt-gdnc
     int prompt_k4x2 = -1;       // --prompt-k4x2 1, --no-prompt-k4x2 0, -1: the engine's default (on)
-    bool prompt_a16 = false;    // --prompt-a16
-    int copy_wide = -1;         // --copy-wide: -1 = the engine's default (off or NIBBLER_COPY_WIDE)
+    int prompt_a16 = -1;        // --prompt-a16, --no-prompt-a16
+    int copy_wide = -1;         // --copy-wide: -1 = the server's default (128, or NIBBLER_COPY_WIDE)
     double host_cache_gib = -1; // --host-cache-gib: -1 = the engine's default (off or NIBBLER_HOST_CACHE_GIB)
-    bool qsa_key16 = false;     // --qsa-key16
+    int qsa_key16 = -1;         // --qsa-key16, --no-qsa-key16
     bool tables_gpu = false;    // --tables-gpu
     int snapshots = -1;         // --snapshots: -1 = auto (or NIBBLER_SNAPSHOTS)
     int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
-    int snap_stride = -1;       // --snap-stride: -1 = the engine's default (off or NIBBLER_SNAP_STRIDE)
+    int snap_stride = -1;       // --snap-stride: -1 = the server's default (8,192, or NIBBLER_SNAP_STRIDE)
     double prompt_slice_ms = -1;   // --prompt-slice-ms: -1 = the engine's default (0 or NIBBLER_PROMPT_SLICE_MS)
+    bool ngram_ssd = false;
+    int ngram_cache_mib = 1024;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
@@ -275,21 +292,28 @@ int main(int argc, char** argv) {
         else if (a == "--model-dir" && has) mf.model_dir = next();
         else if (a == "--drafter-dir" && has) mf.drafter_dir = next();
         else if (a == "--w4-file" && has) mf.w4_file = next();
+        else if (a == "--no-w4") no_w4 = true;
         else if (a == "--api-key" && has) cfg.api_key = next();
         else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
         else if (a == "--kv-gib" && has) kv_gib = std::atof(next().c_str());
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
-        else if (a == "--kv8") kv8 = true;
-        else if (a == "--prompt-r16") prompt_r16 = true;
-        else if (a == "--prompt-hc2") prompt_hc2 = true;
-        else if (a == "--prompt-gdnc") prompt_gdnc = true;
+        else if (a == "--kv8") kv8 = 1;
+        else if (a == "--no-kv8") kv8 = 0;
+        else if (a == "--prompt-r16") prompt_r16 = 1;
+        else if (a == "--no-prompt-r16") prompt_r16 = 0;
+        else if (a == "--prompt-hc2") prompt_hc2 = 1;
+        else if (a == "--no-prompt-hc2") prompt_hc2 = 0;
+        else if (a == "--prompt-gdnc") prompt_gdnc = 1;
+        else if (a == "--no-prompt-gdnc") prompt_gdnc = 0;
         else if (a == "--prompt-k4x2") prompt_k4x2 = 1;
         else if (a == "--no-prompt-k4x2") prompt_k4x2 = 0;
-        else if (a == "--prompt-a16") prompt_a16 = true;
+        else if (a == "--prompt-a16") prompt_a16 = 1;
+        else if (a == "--no-prompt-a16") prompt_a16 = 0;
         else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
         else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
-        else if (a == "--qsa-key16") qsa_key16 = true;
+        else if (a == "--qsa-key16") qsa_key16 = 1;
+        else if (a == "--no-qsa-key16") qsa_key16 = 0;
         else if (a == "--tables-gpu") tables_gpu = true;
         else if (a == "--snapshots" && has) {
             const std::string v = next();
@@ -298,6 +322,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
+        else if (a == "--ngram-ssd") ngram_ssd = true;
+        else if (a == "--ngram-cache-mib" && has) ngram_cache_mib = std::atoi(next().c_str());
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
@@ -328,12 +354,18 @@ int main(int argc, char** argv) {
     (void)prompt_a16, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16, (void)prompt_k8_min, (void)snap_stride;
     (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms;
 #endif
+    if (no_w4) mf.w4_file.clear();   // --no-w4 wins: the start log names no side file
 
     // 4,194,304 pixels = 16,384 patch rows, the largest call the tower's workspace is sized and measured for.
     if (cfg.vision.image_max_pixels < cfg.vision.image_min_pixels || cfg.vision.image_max_pixels > 4'194'304 ||
         cfg.vision.cache_mib < 16 || cfg.vision.cache_mib > 65536) {
         std::fprintf(stderr, "nibbler: --image-max-pixels must be %lld..4194304 and --image-cache-mib 16..65536\n",
                      static_cast<long long>(cfg.vision.image_min_pixels));
+        return 2;
+    }
+    // checked here, so --plan refuses it as a start would (NgramSsd::open checks it again)
+    if (ngram_cache_mib < 64 || ngram_cache_mib > 65536) {
+        std::fprintf(stderr, "nibbler: --ngram-cache-mib must be 64..65536, not %d\n", ngram_cache_mib);
         return 2;
     }
     // The tower first: it must outlive the engine (a running request holds rows of its cache), and on the GPU it is
@@ -347,6 +379,7 @@ int main(int argc, char** argv) {
         es.model_dir = paths.model_dir;
         es.drafter_dir = paths.drafter_dir;
         es.w4_file = paths.w4_file;
+        es.w4 = !no_w4;
         es.max_context = fo.n_ctx;
         es.slots = fo.slots;
         es.kv_gib = kv_gib;
@@ -365,6 +398,8 @@ int main(int argc, char** argv) {
         es.qsa_key16 = qsa_key16;
         es.tables_gpu = tables_gpu;
         es.snapshots = snapshots;
+        es.ngram_ssd = ngram_ssd;
+        es.ngram_cache_mib = ngram_cache_mib;
         return es;
     };
 #endif

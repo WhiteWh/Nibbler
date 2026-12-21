@@ -429,6 +429,27 @@ void test_parser(const text::Tokenizer& tok) {
                "forced call: %s", error.c_str());
     }
 
+    // tool_choice required: the opening ends at "<function", the model writes "=name>" and the rest
+    {
+        const std::string req = "{\"messages\": [{\"role\": \"user\", \"content\": \"x\"}], \"reasoning_effort\": \"off\", "
+                                "\"tool_choice\": \"required\", \"tools\": " + std::string(kTools) + "}";
+        json::Document d;
+        Prompt p;
+        std::string error;
+        const bool ok = d.parse(req) && enc.encode(d.root(), p, &error);
+        const std::string opening = Encoder::forced_opening(p.forced_tool);
+        std::vector<TokenId> v;
+        tok.encode_with_special(opening, v);
+        tok.encode("=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n", v);
+        v.push_back(tok.special_id("</tool_call>"));
+        v.push_back(tok.special_id("<|im_end|>"));
+        const Reply r = run(p.thinking(), v);
+        expect(ok && p.tool_choice == ToolChoice::required && p.forced_tool.empty() &&
+                   opening == "<tool_call>\n<function" && r.calls.size() == 1 && r.calls[0].name == "bash" &&
+                   r.calls[0].args == R"({"cmd": "ls"})" && r.content.empty() && r.finish == "tool_calls",
+               "forced call, required: %s", error.c_str());
+    }
+
     // ---- random token streams ----
     std::vector<TokenId> pool;   // tokens that make tags likely
     for (std::string_view s : {"<function=", "bash", "write_file", ">", "\n", "<parameter=", "cmd", "content", "n",

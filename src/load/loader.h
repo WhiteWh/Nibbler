@@ -39,6 +39,7 @@ struct LoadOptions {
     // The n-gram table is not read: the engine maps its file read-only and the kernels read the rows through the page
     // cache (the GPU reads pageable memory; a table larger than the free memory stays on disk). Flash-Next's 51 GB.
     bool ngram_mmap = false;
+    bool skip_ngram = false;             // --ngram-ssd: the n-gram table stays on the SSD (plan skips its region)
 };
 
 enum class Where : uint8_t { device, mapped, skip };

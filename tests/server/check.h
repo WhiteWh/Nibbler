@@ -168,5 +168,7 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo);
 void test_model_view(const text::Tokenizer& tok);
 void test_cache_salt(const text::Tokenizer& tok);
 void test_cache_prompt(const text::Tokenizer& tok);
+void test_cache_divergence(const text::Tokenizer& tok);
+void test_prediction(const text::Tokenizer& tok);
 
 }  // namespace fp4::server::test

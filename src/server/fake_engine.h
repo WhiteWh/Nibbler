@@ -80,6 +80,7 @@ public:
         long owners = 0;   // use_count of the first span's owner while the engine held it
         std::string cache_salt;   // RequestSpec::cache_salt
         bool cache_prompt = true; // RequestSpec::cache_prompt
+        std::vector<int32_t> prediction;   // RequestSpec::prediction
     };
     std::vector<Seen> seen() const;
 

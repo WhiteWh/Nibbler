@@ -62,7 +62,7 @@ FakeEngine checks it again.
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 40, "experts": 256, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [320 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
 | `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts with data: URLs (below); reasoning_effort, tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
-| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). |
+| `POST /v1/completions` | Raw prompt (special tokens parsed), plain and streamed; `<\|image_pad\|>` / `<\|video_pad\|>` refused (a raw prompt has no pictures). `logprobs: true` / `top_logprobs` (since lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). |
 | `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
 | `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
@@ -113,6 +113,34 @@ Beyond the route table (S14 2.2, 2.8):
   conversation too: rare, the engine ends the thinking itself). Tests: server_tests `nocache` and `vision` (2b),
   `engine_salt_tests`. Benchmarks that send it (the App's speed test, tools/appbench.py, prosebench.py) now read
   every prompt cold, also the parallel streams' identical prompts.
+- **`prediction`** (2026-12-20, OpenAI's predicted outputs; pr-predict, ported from the Mistral fork's lever 14):
+  `{"type": "content", "content": "<text>"}`, or `content` as a list of `{"type": "text", "text": ...}` parts, which
+  are joined. The text the answer is expected to repeat largely, such as an edited file. Read in chat completions
+  and /v1/completions; Messages and Responses have no such field (OpenAI defines it for chat completions only), so
+  their bodies' `prediction` is ignored. The server tokenizes it as plain text (special-token names stay text) and
+  hands it over as `RequestSpec::prediction` on every pass of the request; the engine bounds it to the context length.
+  The engine's prompt-lookup drafts (always on in the server) copy from it as from the prompt (src/engine/README.md
+  "Prediction field"). Drafts are only checked against the tokens the model chooses, so the answer is the same with
+  or without it; only the speed changes. It is a hint, so a shape the server does not know is ignored instead of
+  refused: not an object, a `type` other than `content`, `content` neither a string nor a list, parts that are not
+  text parts, an empty text. With a prediction, `usage` gets `completion_tokens_details` with
+  `accepted_prediction_tokens` (drafts proposed from the prediction and kept, `Finish::prediction_accepted`, at most
+  the prediction's length) and `rejected_prediction_tokens` (the prediction's other tokens); the streamed usage chunk
+  too. These are the engine's counts: OpenAI counts by its own matching, and a token the model chooses at the end of a
+  copy window is not counted even when it equals the prediction. Without a prediction, `usage` is unchanged. Tests:
+  server_tests `prediction` (FakeEngine), `engine_predict_tests`.
+
+- **Call guard** (2026-12-20, lever 46, pr-toolgate; `NIBBLER_CALL_GUARD=0` switches it off): Qwen4 sometimes writes
+  `<tool_call>read_file>...` (or `<tool_call>=read_file>`, `<tool_call>function=...`) instead of
+  `<tool_call>\n<function=read_file>`; the parser cannot read such a call and the client gets it as text. On 117
+  agent prompts with thinking off the defaults did it on 4 (stage 1 on 2), sampled up to 18 times in 20
+  (src/engine README "Tool calls with thinking off"). With tools in the request, after a `<tool_call>` the model wrote
+  in the answer (not in the thinking), the next id must be "\n"; when it is not, the server drops that id, cuts the
+  pass and writes "\n<function" itself (one more pass, as for a forced call: the prompt, the kept ids and these;
+  the cache makes it cheap), and the model goes on with "=name>". Not "\n<function=": "=" and the name's start are one
+  token for the model ("=read"), and a lone "=" pushed it to other tools. Measured: the four worst prompts 80/80
+  readable calls with the right tool and argument (31/80 without); +70-80 ms per guarded call, nothing when it does
+  not fire. Tests: server_tests `stream` ("call guard", "call guard off").
 
 Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_found`, prompt + max_tokens + 8 over
 the context 400 `context_length_exceeded` (the widened prompt, every image row counted), `logit_bias` and non-text
@@ -239,23 +267,58 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 ## nibbler
 
 `nibbler [--fake] [--host 127.0.0.1] [--port 8086] [--alias id] [--models dir] [--model-dir dir] [--drafter-dir dir]
-[--w4-file file] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--build-info text] [--late-system-as-user] [--answer-room n]
+[--w4-file file] [--no-w4] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--build-info text] [--late-system-as-user] [--answer-room n]
 [--thinking-loop n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
 [--fake-round n] [--fake-reply n] [--fake-think-control] [--no-vision] [--image-max-pixels n] [--image-cache-mib n]
 [--no-image-fetch]`.
 Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the
 checkpoint folder.
 
-`--prompt-gdnc` (2026-12-16, default off): long prompts' chunks (the K8 chunks: reads of 4,096 tokens and more) run
-the GDN scan in chunked form on tensor cores
-(engine `prompt_gdnc`, src/engine README "GDN scan in chunked form"); `tools\start-nibbler.ps1 -PromptGdnc`, installed
-settings.json `"promptGdnc": true`. Without the flag `NIBBLER_PROMPT_GDNC=1` still turns it on.
+**Defaults since 2026-12-20** (the user's decision; docs/LEVERS.md 39, 41, 42): `--prompt-r16`, `--prompt-hc2`,
+`--prompt-gdnc`, `--prompt-a16` (it acts only with `--kv8`, itself on by default: below), `--qsa-key16`, `--copy-wide 128` and `--snap-stride
+8192` are on without being asked for (engine.cpp `core_options`; `Settings` -1 = the server's default). Each is turned
+off with `--no-prompt-r16`, `--no-prompt-hc2`, `--no-prompt-gdnc`, `--no-prompt-a16`, `--no-qsa-key16`, `--copy-wide
+0` and `--snap-stride 0` (settings.json `false` / `0`); the plain flags still say on. Where an option's environment
+variable is set (`NIBBLER_PROMPT_R16`, `_HC2`, `_GDNC`, `_A16`, `NIBBLER_QSA_KEY16`, `NIBBLER_COPY_WIDE`,
+`NIBBLER_SNAP_STRIDE`) and the flag is not given, the variable decides as before. The core's own defaults
+(`CoreOptions`, what the engine's tests open) stay off. What the defaults cost: +0.59 GiB in the GPU share (wide copy
+rounds), ~5 % fewer tokens in the same KV pool (Key16), and the automatic snapshot pool takes 96 entries instead of 64
+when it grows (snap_stride; docs/memory.md). The measurement behind the switch: docs/LEVERS.md rows 39, 41, 42.
 
-`--prompt-hc2` (2026-12-18, default off): with `--prompt-r16`, the hyper-connection reads of those chunks run the
-faster kernels (engine `prompt_hc2`, src/engine README "Faster hyper-connection kernels in K8 prompt chunks"): reads
-+3.9-4.6 % at 8K-16K, the numbers change in the last bits (the gate in the prompt form passes);
-`tools\start-nibbler.ps1 -PromptHc2`, installed settings.json `"promptHc2": true`. Without `--prompt-r16` it does
-nothing (the start report says so).
+**`--kv8` on by default since 2026-12-20** (the user's decision; docs/LEVERS.md 40): the conversation cache as 8-bit
+codes (engine `kStageKv8`, gate-passed, tests/gate README "kv8"): the same pool holds 1.86x the tokens, decode is equal
+(32-row round 28.43 against 28.30-28.92 ms), and `--prompt-a16` acts. `--no-kv8` (settings.json `"kv8": false`,
+`tools\start-nibbler.ps1 -NoKv8`) keeps the 16-bit cache; `NIBBLER_KV8=0/1` decides where neither flag is given.
+`engine::kServeKv8` stays false, so nibbler-run and the engine's tests keep their forms.
+
+**The call guard stays on by default** (the user's decision, 2026-12-20; "Call guard" below, `NIBBLER_CALL_GUARD=0`
+off).
+
+`--prompt-r16` (2026-12-16; default on since 2026-12-20, `--no-prompt-r16` off): long prompts' chunks (the K8
+chunks: reads of 4,096 tokens and more) keep the hyper-connection streams in BF16 (engine `prompt_r16`, src/engine
+README "BF16 streams in K8 prompt chunks"): reads +4.9-5.2 %, the gate in the prompt form passes.
+`tools\start-nibbler.ps1 -NoPromptR16`, installed settings.json `"promptR16": false`.
+
+`--prompt-gdnc` (2026-12-16; default on since 2026-12-20, `--no-prompt-gdnc` off): long prompts' chunks run the GDN
+scan in chunked form on tensor cores (engine `prompt_gdnc`, src/engine README "GDN scan in chunked form"): reads
++3.6-5.1 %; `tools\start-nibbler.ps1 -NoPromptGdnc`, installed settings.json `"promptGdnc": false`.
+
+`--prompt-hc2` (2026-12-18; default on since 2026-12-20, `--no-prompt-hc2` off): with `--prompt-r16`, the
+hyper-connection reads of those chunks run the faster kernels (engine `prompt_hc2`, src/engine README "Faster
+hyper-connection kernels in K8 prompt chunks"): reads +3.9-4.6 % at 8K-16K, the numbers change in the last bits (the
+gate in the prompt form passes); `tools\start-nibbler.ps1 -NoPromptHc2`, installed settings.json `"promptHc2": false`.
+Without `--prompt-r16` it does nothing (the start report says so).
+
+`--prompt-a16` (2026-12-16; default on since 2026-12-20, `--no-prompt-a16` off): with `--kv8`, long prompts' chunks
+attend with q and P at 16 bits (engine `prompt_a16`, src/engine README "Prompt attention at 16 bits"): ~1.4 % at 32K;
+without `--kv8` it does nothing (the start report says so). `tools\start-nibbler.ps1 -NoPromptA16`, installed
+settings.json `"promptA16": false`.
+
+`--copy-wide N` (2026-12-17; default 128 since 2026-12-20, 0 off): after a confirmed copy from the prompt, a round of
+one request may verify up to N rows (64, 128; engine `wide`, src/engine README "Wide copy rounds", "Wide round
+policy"): rewrites and edits +8-61 %, other writing unchanged, greedy output the same; +0.59 GiB of the GPU share.
+`tools\start-nibbler.ps1 -CopyWide 0`, installed settings.json `"copyWide": 0`; without the flag `NIBBLER_COPY_WIDE`
+still sets it.
 
 `--prompt-k8-min N` (2026-12-16, for tests): prompts (a request's uncached rest) of N tokens and more read on the
 8-bit path; shorter ones on the 4-bit path, the decode windows' bits (engine `prompt_k8_min`, src/engine README). The
@@ -266,7 +329,7 @@ over all tokens and time. 1K-3K reads alone ran 9-11 % faster. `--prompt-r16` an
 reads, so they follow N. `tools\start-nibbler.ps1 -PromptK8Min 0`, installed settings.json `"promptK8Min": 0`; without
 the flag `NIBBLER_PROMPT_K8_MIN` still sets it.
 
-`--snap-stride N` (2026-12-17, default off; servers from 2026-12-17): long prompt reads also keep a snapshot every N
+`--snap-stride N` (2026-12-17; default 8192 since 2026-12-20, 0 off): long prompt reads also keep a snapshot every N
 tokens (rounded up to whole prompt chunks, at chunk ends the read cuts anyway: the same bits) and where a prompt
 leaves the longest prefix the cache has seen, so a NEW conversation about the same long document resumes near the
 document's end instead of reading it again (engine `BatchConfig::snap_stride`, src/engine README "Snapshots along
@@ -274,8 +337,9 @@ long reads"). Measured on a 104K-token document: a new question 15.5 s -> 0.9 s,
 continued conversation was already fast (49 ms) and stays so. Reads give the same tokens with the option on and
 off; a read resumed from one of these snapshots rounds like any cache hit (with the 8-bit prompt path a short rest is
 read on the 4-bit path; with `--prompt-gdnc` the fork cut changes the chunking), src/engine README. No extra GPU memory (snapshot entries come from the
-existing pool; a conversation keeps at most 4). `tools\start-nibbler.ps1 -SnapStride 8192`, installed settings.json
-`"snapStride": 8192`; without the flag `NIBBLER_SNAP_STRIDE` still sets it.
+existing pool; a conversation keeps at most 4; the automatic pool takes half as many entries again, docs/memory.md).
+`tools\start-nibbler.ps1 -SnapStride 0`, installed settings.json `"snapStride": 0`; without the flag
+`NIBBLER_SNAP_STRIDE` still sets it.
 
 `--prompt-slice-ms N` (2026-12-20, default 0): while other slots decode, a prompt read goes on with further chunk
 parts until N ms have passed before the next decode round (engine `BatchConfig::prompt_slice_ms`, src/engine README
@@ -293,10 +357,34 @@ room), `snapshots_used` / `snapshots` (the pool), `snapshots_taken`, `host_conve
 branched off one, which stays as it was), `evictions_snapshots` / `evictions_pages` (for a snapshot entry / for KV
 pages) and `evictions_branched` (of those, conversations a later request had branched off: older versions of a
 conversation that went on, wanted again only by a request that goes back to the older version; since 0.4.8 they go first), `snapshots_thinned`
-(older snapshots a conversation let go). A pool that stays full while `evictions` climb, and not mostly
+(older snapshots a conversation let go) and `snapshots_dropped` (since 2026-12-20: entries a full pool took from
+idle conversations instead of evicting one; each keeps the entry its next turn resumes from, src/engine README
+"Snapshot entries before conversations"). A pool that stays full while `evictions` climb, and not mostly
 `evictions_branched`, wants more snapshots or a larger KV pool. The FakeEngine fills the ones its small cache has
 (lookups, hits, tokens_reused, evictions, conversations). `/slots` stays llama.cpp's array of slots: the counters belong
 to no slot.
+
+Cache divergence (docs/LEVERS.md lever 47, 2026-12-20): `divergences` counts requests whose prompt left the cached
+conversation they continue before its ideal point (its prompt + the reply the model wrote, all but the last token),
+`divergence_tokens_lost` the tokens that cost (from the cache's restart point to where the conversation's text ends in
+the new prompt), `divergence_last_at` / `divergence_last_ideal` the newest one's positions (-1: none yet). The engine's
+cache lookup compares where its match stopped anyway (`ConvCache::find`, engine_api.h `cache_divergence`): the
+conversation is the idle one with the longest common prefix; a prompt that holds it whole, a retry (a prefix of it)
+and another conversation (the difference lies before its last reply and that reply's last 12 ids do not come back
+later in the prompt) count nothing. `NIBBLER_CACHE_TRACE=1` (off by default) also logs one line per such engine pass:
+`nibbler: cache divergence: request <id> pass N (engine id, slot): ideal I, differs at D (in its last reply / in the
+history), resumes at R, cached text ends at E in the new prompt: L tokens read again; at "<text before>|": cached
+"..." new "..." (ids a / b)`, about 40 characters of each side with newlines escaped. The snippets are conversation
+text: they go to the local log only. Causes it finds: a client that drops the thinking (`reasoning_content`, Anthropic
+thinking blocks), edits or clears earlier turns, or a reply that renders other than the model wrote it.
+`tools/cachediv.py` drives long tool chains through the routes as different clients send them back and lists the
+divergences per client. Measured 2026-12-21 (real model, greedy, 12-request tool chains, efforts low / high / off):
+clients that send the replies back as received (OpenAI chat with `reasoning_content`, Anthropic blocks plain and
+streamed, Responses items) resumed at the ideal point on all 77 resumes: the server's own rendering of thinking,
+text and calls showed no drift. Divergences came only from clients changing text: thinking dropped (9 of 11 resumes,
+31-130 tokens each), arguments re-serialized with sorted keys (the parameters render in the client's key order: 2-3
+of 11, 59-120 tokens; compact spacing alone changes nothing), old tool results cleared (every request after the
+clear re-read 2.7-5.1K tokens, 300-900 of them only because the restart snapshot lies at the end of the system turn).
 
 `--host-cache-gib N` (2026-12-17, default 0 = off): the conversation cache's host tier (engine `host_cache_gib`,
 src/engine README "Host tier"): conversations the GPU pool evicts keep their KV pages and snapshots in N GiB of pinned
@@ -304,12 +392,12 @@ Windows RAM (taken at start) and are copied back when a later request continues 
 being read again; the same tokens. `tools\start-nibbler.ps1 -HostCacheGib N`, installed settings.json
 `"hostCacheGib": N`; without the flag `NIBBLER_HOST_CACHE_GIB` still sets it.
 
-`--qsa-key16` (2026-12-17, default off): decode windows pick the attended groups of the 10 full-attention layers from
+`--qsa-key16` (2026-12-17; default on since 2026-12-20, `--no-qsa-key16` off): decode windows pick the attended groups of the 10 full-attention layers from
 an f16 copy of the QSA index keys, with exact rescoring of the uncertain ones: the same groups and tokens bit for bit,
 faster writing at long context (engine `qsa_key16`, src/engine README "Key16", src/kern/qsa README "Key16"):
 writing (decode) +4 % at 128K tokens, +16 % at 512K, +30 % at 1M (65 -> 85 tok/s), measured 2026-12-17 with DFlash drafts A B B A; short contexts about unchanged (the kernel costs ~2 us per layer more below 16K). The copy takes 660 B per token inside the KV pool (`--kv-gib`), so ~5 % fewer tokens fit in the
-same pool (kv8). `tools\start-nibbler.ps1 -QsaKey16`, installed settings.json `"qsaKey16": true`; without the flag
-`NIBBLER_QSA_KEY16=1` still turns it on.
+same pool (kv8). `tools\start-nibbler.ps1 -NoQsaKey16`, installed settings.json `"qsaKey16": false`; without the
+flag `NIBBLER_QSA_KEY16` still decides.
 
 `--tables-gpu` (2026-12-19, default off, experimental: for 64 GB machines, not tested on one): the gather tables
 (embedding, n-gram table, drafter codebooks, 20.26 GiB) go into the device block in the GPU share instead of mapped
@@ -320,6 +408,13 @@ speed (A B B A on this laptop). A start refused for want of pinned room says whe
 The first start on a 64 GB laptop (0.4.5, issue #4) failed at the CUDA graphs; fixed 2026-12-20 (src/engine README
 "The CUDA graphs", docs/memory.md) and tested here with the share held at 48 GB (`NIBBLER_DEV_SHARE_FREE_GIB`).
 `tools\start-nibbler.ps1 -TablesGpu`, settings.json `"tablesGpu": true`; without the flag `NIBBLER_TABLES_GPU=1`.
+
+`--ngram-ssd` (2026-12-21, default off; pull request #15): the 19.07 GiB n-gram table stays in the checkpoint files,
+and each window's and prompt chunk's rows are read through a page cache of plain RAM (`--ngram-cache-mib N`, 64..65536,
+default 1024). Without `--tables-gpu` it frees 19 GiB of pinned Windows RAM; with it, the block shrinks by as much
+(a 64 GB machine's start fits a 32 GB share instead of 48). The same tokens; writing about 9 % and long reads about
+15 % slower (src/engine README "N-gram table on the SSD"). `/metrics` `engine.ngram_ssd`: pages, hits, ssd_reads,
+stage_us. `tools\start-nibbler.ps1 -NgramSsd [-NgramCacheMib N]`, settings.json `"ngramSsd": true`, `"ngramCacheMib"`.
 
 `--snapshots N|auto` (2026-12-19): the snapshot pool's entries, the conversation cache's resume points (74.4 MiB of
 pinned RAM each); auto (no option) is the choice it always was (32, 64 with room, fewer when short), 0 turns the
@@ -337,7 +432,7 @@ no cache: memory and behaviour as before vision, image requests 400. `--image-ma
 results stay as sent, and /health says `"image_fetch": false`.
 
 Model files (src/model/paths.h): `--models <root>` names a models folder that holds `qwen4-nvfp4\` (the checkpoint:
-`config.json`, `tiktoken.model`, `tokenizer_config.json`, the 11 `model-000NN-of-00011.safetensors`), `dflash2\`
+`config.json`, `tiktoken.model`, `tokenizer_config.json`, the shards `model-0000N-of-00004.safetensors`), `dflash2\`
 (`config.json`, `model.safetensors`) and `w4\dense-nvfp4.safetensors` (the dense_w4 side file, in a folder of its own
 because the loader reads every `*.safetensors` of a folder). Without `--models`: `<exe dir>\..\models` when that
 folder exists (the installed layout `<dir>\bin\nibbler.exe` + `<dir>\models\`), else this machine's development
@@ -348,6 +443,18 @@ run needs are checked (the fake engine: the tokenizer's two; the real engine: th
 missing one stops the start with exit code 1 and a plain message on stderr: the file, the folder it was expected in,
 where that folder came from, and "run the Nibbler installer again, or start with --models". A missing side file is not
 an error: the engine starts without dense_w4 (slower) and says so.
+
+**`--no-w4`** (2026-12-20, the user's request: the side file is the user's choice): dense_w4 off on purpose
+(`Settings::w4` false, `CoreOptions::w4_off`). The side file is neither opened nor hashed and need not be there; the
+start log says `dense_w4: off (--no-w4): the dense matrices stay K8 / BF16, the side file is not read` instead of the
+missing file's `WARNING: dense_w4 is OFF`, and nothing goes to stderr. The engine then runs as without a valid file:
+the dense matrices in K8 / BF16 from the checkpoint (with the file, writing was 13-20 % faster: src/kern/prod README
+"W4 defaults", 2026-12-09, one request 154.5 -> 186.0 tok/s, four 350 -> 394), and since the 8-bit prompt path
+(`prompt_k8`) needs dense_w4, `--prompt-r16`, `--prompt-hc2`, `--prompt-gdnc`, `--prompt-k4x2` and `--prompt-a16` have
+nothing to act on. `--no-w4` wins over `--w4-file` (the start log then names no side file) and over `NIBBLER_W4_FILE`.
+`--plan` takes it into account (its `plan.w4` says whether dense_w4 would be on; docs/memory.md). settings.json
+`"w4": false` (the Nibbler app's setup, `installer\install.ps1 -NoW4`, `install.sh --no-w4`) makes
+`tools\start-nibbler.ps1` (`-NoW4`) and `installer/linux/start-nibbler.sh` pass it, without `--w4-file`.
 
 Other start errors in plain words (stderr, exit code 1): not an N1X ("this build runs only on the NVIDIA N1X (compute
 capability 12.1)"), a driver older than the CUDA runtime ("update the NVIDIA driver to 616.41 or later"; on Linux
@@ -468,10 +575,11 @@ whose turn holds an unclosed `<tool_call>` (a forced opening) gets the rest of t
 `script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks `RequestSpec::media` by
 the rules above (an invalid spec is refused like a bad prompt), hashes every span's rows, keeps the owners until the
 request is done, and `seen()` gives the last 64 submissions (prompt length, pads, spans with keys and row hashes,
-`cache_salt`, `cache_prompt`). Its prefix cache honours `cache_salt` as the real one does (only conversations with the
-same salt), and `cache_prompt` false (no match, nothing kept).
+`cache_salt`, `cache_prompt`, `prediction`). Its prefix cache honours `cache_salt` as the real one does (only
+conversations with the same salt), and `cache_prompt` false (no match, nothing kept). Its `Finish::prediction_accepted`
+is the prefix of its reply that equals `RequestSpec::prediction`.
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache]`, 12 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|fetch|modelview|salt|nocache|prediction|divergence]`, 12 s)
 
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (40 x 8 distinct ids < 256 per
   record), one request's records against its written text (the prompt's last token first, then every written token
@@ -482,6 +590,17 @@ same salt), and `cache_prompt` false (no match, nothing kept).
   `""` and `null` are no salt, three random salts all read cold; Messages and Responses carry the salt (cold, then a
   hit), completions hands it to the engine; a number is refused (400). On the real engine: `engine_salt_tests`
   (tests/engine) and `doc_cache_real.py` (below).
+- prediction (`dialect_tests.cpp` `test_prediction`, 2026-12-20, 15 checks): no prediction gives no
+  `completion_tokens_details`. The string form and the text-part form reach the engine as the plain-text tokens
+  (parts joined), with the same reply; the usage counts add up to the prediction's length (the FakeEngine accepts the
+  prefix of its reply that equals the prediction, `seen().prediction`). Special-token names stay text. A streamed
+  request with include_usage carries the counts. Eight odd shapes (null, a string, a number, another type, a
+  non-string content, no content, non-text parts, empty text) are ignored with 200. /v1/completions hands it over;
+  Messages and Responses ignore it. 2026-12-20: all sections 3,855 checks, 0 failed, 24.5 s.
+- stream, lever 46 (2026-12-20, pr-toolgate, 4 checks more): /v1/completions with logprobs, plain and streamed; the
+  call guard with a scripted malformed reply (the second pass from the prompt plus `<tool_call>\n<function` gives
+  the call read_file {"path": "src/main.cpp"}) and with `NIBBLER_CALL_GUARD=0` (the text stays, no call). All
+  sections 3,859 checks, 0 failed, 25.0 s.
 
 - golden: the 27 captured Basalt requests (tests/golden/basalt/agent and chat) with Basalt's ids and logprobs as
   scripts: prompt ids, key order, content, reasoning, tool calls, finish, usage, cached tokens, logprobs, stream

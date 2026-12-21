@@ -8,13 +8,13 @@
 # Windows PowerShell 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
 #                                            build under build\ (refused: it names this machine), into build\release
-#   package.ps1 -Build int40 -Version 0.4.8 -Out D:\release
+#   package.ps1 -Build int40 -Version 0.4.10 -Out D:\release
 #   package.ps1 -SideFile <dense-nvfp4.safetensors>   (must match its entry in installer\models.json)
 #   package.ps1 -CudaBin <folder>            where the CUDA DLLs come from when the build has no CMakeCache.txt
 # The smoke test takes its tokenizer from the installed model files (NIBBLER_MODELS, else %LOCALAPPDATA%\Nibbler\models).
 param(
     [string]$Build = '',            # a folder under build\ or a path; empty: the newest build with bin\nibbler.exe
-    [string]$Version = '0.4.8',     # the server's kVersion (src/server/server.h): keep the two equal
+    [string]$Version = '0.4.10',     # the server's kVersion (src/server/server.h): keep the two equal
     [string]$Out = '',              # empty: build\release
     [string]$SideFile = '',         # empty: w4\dense-nvfp4.safetensors of the installed model files
     [string]$TokenizerDir = '',     # for --fake; empty: the checkpoint folder of the installed model files

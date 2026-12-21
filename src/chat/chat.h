@@ -119,7 +119,9 @@ public:
     bool encode(const json::Value& request, Prompt& out, std::string* error, const EncodeOptions& options = {}) const;
 
     // The text that opens a call the server forces (tool_choice required or named): the parser must be fed its
-    // tokens as if the model had written them. An empty name opens a call to any tool.
+    // tokens as if the model had written them. An empty name opens a call to any tool and ends at "<function", so the
+    // model writes "=name>" itself: "=" and the name's start are one token for it ("=read"), and a prompt that ends
+    // with a lone "=" pushed it to other tools (the call guard's finding, src/server README "Call guard").
     static std::string forced_opening(std::string_view name);
 
     CacheStats cache_stats() const;

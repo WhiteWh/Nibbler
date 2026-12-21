@@ -67,6 +67,9 @@ struct Gather {
 #if defined(NIBBLER_MODEL_FLASH_NEXT)
     uint64_t shard_off[kShards];   // kSharded: byte offset of shard k from `table`
 #endif
+    // --ngram-ssd: [rows][16][128] E4M3 assembled on the host (row j, head h at staged + j * 2048 + h * 128);
+    // non-null: the hash is skipped and the rows come from here instead of `table` (the same bytes)
+    const uint8_t* staged = nullptr;
 };
 cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl = true);   // up to kMaxRows rows
 // Up to ncap rows (any ncap >= 1: windows and prompt chunks), one CTA per row.

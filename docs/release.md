@@ -119,8 +119,8 @@ side keeps the public text.
   - The owner creates a write token.
   - Make a model repository for the side file. It holds:
     - `dense-nvfp4.safetensors`;
-    - its two manifests from the side file's folder, `dense-nvfp4.manifest.json` and `calib/corpus.manifest.json`
-      (both hold relative names only);
+    - its manifests from the side file's folder, `dense-nvfp4.manifest.json`, `calib/corpus.manifest.json` and, since
+      v3, `calib/<part>/corpus.manifest.json` (all hold relative names only; the corpus texts are not uploaded);
     - the model card `installer\hf\README.md`.
   - Upload with the `hf` CLI: `hf upload <user>/<repo> <folder> .` (the token needs write access to that repository).
 - **The side file is published** at `HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler` (since 0.1.1 the installer downloads it;
@@ -128,6 +128,6 @@ side keeps the public text.
   `installer\models.json`, then package again. `"source": "bundled"` in models.json would put a file into the zip
   instead (`package.ps1 -SideFile`).
 - **Licenses:**
-  - The checkpoints (`nvidia/Qwen4-35B-A3B-NVFP4`, `RadixArk/Qwen4-35B-A3B-NVFP4`) and the drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) are
+  - The checkpoint (`nvidia/Qwen4-35B-A3B-NVFP4`) and the drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) are
     Apache-2.0. The installer downloads them from their own repositories; they are never re-hosted.
   - `THIRD-PARTY-NOTICES.md` carries their notice.

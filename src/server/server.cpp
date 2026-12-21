@@ -341,7 +341,7 @@ void ApiServer::Impl::props(net::Response& res) {
     j.kv_bool("supports_reasoning_effort", true).kv_bool("supports_system_role", true);
     j.kv_bool("supports_preserve_reasoning", true).end_obj();
     j.kv("model_path", cfg.model_path).kv("build_info", cfg.build_info);
-    j.key("nibbler").obj().kv("version", kVersion).key("capabilities").arr().str("logprobs");
+    j.key("nibbler").obj().kv("version", kVersion).kv_bool("dense_w4", st.dense_w4).key("capabilities").arr().str("logprobs");
     if (vision.images()) j.str("vision");
     if (vision.video()) j.str("video");
     j.end_arr().end_obj();
@@ -430,7 +430,12 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("host_saves", c.host_saves).kv_int("host_restores", c.host_restores);
     j.kv_int("takeovers", c.takeovers).kv_int("forks", c.forks).kv_int("evictions_snapshots", c.evictions_snapshots);
     j.kv_int("evictions_pages", c.evictions_pages).kv_int("evictions_branched", c.evictions_branched);
-    j.kv_int("snapshots_thinned", c.snapshots_thinned).end_obj();
+    j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
+    j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
+    j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
+    if (st.ngram_ssd)
+        j.key("ngram_ssd").obj().kv_int("pages", static_cast<int64_t>(st.ngram_pages)).kv_int("hits", static_cast<int64_t>(st.ngram_hits))
+            .kv_int("ssd_reads", static_cast<int64_t>(st.ngram_reads)).kv_int("stage_us", static_cast<int64_t>(st.ngram_us)).end_obj();
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }

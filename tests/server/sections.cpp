@@ -87,7 +87,8 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
     J p(r.body);
     expect(r.status == 200 && p["build_info"].as_string().starts_with("basalt") && p["total_slots"].as_int64() == 8 &&
                p["model_alias"].as_string() == cfg.model_id && !p.root().find("role") &&
-               p["default_generation_settings"]["n_ctx"].as_int64() == 524288,
+               p["default_generation_settings"]["n_ctx"].as_int64() == 524288 &&
+               p["nibbler"]["dense_w4"].is_bool() && p["nibbler"]["dense_w4"].as_bool(),
            "props: %s", r.body.substr(0, 300).c_str());
 
     r = rig.get("/slots");
@@ -366,6 +367,47 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
                "forced call: %s", r.body.substr(0, 400).c_str());
     }
 
+    // The call guard (lever 46): the model writes <tool_call> and then the name without "\n<function=" (as Qwen4 does
+    // on some prompts); the server cuts there, writes "\n<function" and the model (scripted) goes on in a second pass.
+    // NIBBLER_CALL_GUARD=0: the reply stays the unreadable text.
+    {
+        const std::string body = chat_body("read it again", tools + ", \"reasoning_effort\": \"off\"");
+        J req(body);
+        chat::Encoder enc(tok);
+        chat::Prompt pr;
+        std::string err;
+        enc.encode(req.root(), pr, &err);
+        std::vector<int32_t> prompt = pr.ids, bad, prompt2 = pr.ids, good;
+        tok.encode_with_special("<tool_call>read_file>\npath: src/main.cpp\n</parameter>\n</function>\n</tool_call><|im_end|>", bad);
+        rig.engine->script(prompt, bad);
+        tok.encode_with_special("<tool_call>", prompt2);
+        tok.encode("\n<function", prompt2);
+        tok.encode_with_special("=read_file>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n</function>\n</tool_call><|im_end|>", good);
+        rig.engine->script(prompt2, good);
+        r = rig.post("/v1/chat/completions", body);
+        J gb(r.body);
+        const json::Value& gm = gb["choices"][0]["message"];
+        expect(gb["choices"][0]["finish_reason"].as_string() == "tool_calls" &&
+                   gm["tool_calls"][0]["function"]["name"].as_string() == "read_file" &&
+                   gm["tool_calls"][0]["function"]["arguments"].as_string() == "{\"path\": \"src/main.cpp\"}",
+               "call guard: %s", r.body.substr(0, 400).c_str());
+#ifdef _WIN32
+        _putenv_s("NIBBLER_CALL_GUARD", "0");
+#else
+        setenv("NIBBLER_CALL_GUARD", "0", 1);
+#endif
+        r = rig.post("/v1/chat/completions", body);
+        J ob(r.body);
+        expect(ob["choices"][0]["finish_reason"].as_string() == "stop" && !ob["choices"][0]["message"].find("tool_calls") &&
+                   ob["choices"][0]["message"]["content"].as_string().starts_with("<tool_call>read_file>"),
+               "call guard off: %s", r.body.substr(0, 400).c_str());
+#ifdef _WIN32
+        _putenv_s("NIBBLER_CALL_GUARD", "");
+#else
+        unsetenv("NIBBLER_CALL_GUARD");
+#endif
+    }
+
     // Logprobs with made-up numbers: n alternatives per token, the written token first.
     r = rig.post("/v1/chat/completions", chat_body("lp fake:tokens=5", "\"reasoning_effort\": \"off\", \"logprobs\": true, \"top_logprobs\": 3"));
     b.parse(r.body);
@@ -374,6 +416,19 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
     for (const json::Value& e : lpc.items())
         lp_ok = lp_ok && e["top_logprobs"].size() == 3 && e["top_logprobs"][0]["token"].as_string() == e["token"].as_string();
     expect(lp_ok, "logprobs: %s", r.body.substr(0, 300).c_str());
+    // The same on a raw completion (lever 46: tools/toolgate.py reads a call's second token this way); without
+    // logprobs the answer keeps its keys (the raw goldens below).
+    r = rig.post("/v1/completions", R"({"prompt": "lp fake:tokens=4", "max_tokens": 4, "logprobs": true, "top_logprobs": 2})");
+    b.parse(r.body);
+    const json::Value& lpr = b["choices"][0]["logprobs"]["content"];
+    bool lpr_ok = r.status == 200 && lpr.size() == 4;
+    for (const json::Value& e : lpr.items())
+        lpr_ok = lpr_ok && e["top_logprobs"].size() == 2 && e["top_logprobs"][0]["token"].as_string() == e["token"].as_string();
+    expect(lpr_ok, "raw logprobs: %s", r.body.substr(0, 300).c_str());
+    r = rig.post("/v1/completions", R"({"prompt": "lp fake:tokens=4", "max_tokens": 4, "logprobs": true, "top_logprobs": 2, "stream": true})");
+    expect(r.status == 200 && r.body.find("\"text_completion.chunk\"") != std::string::npos &&
+               r.body.find("\"logprobs\": {\"content\": [{\"token\"") != std::string::npos,
+           "raw logprobs, streamed: %s", r.body.substr(0, 300).c_str());
 
     // The engine fails in the middle: an error chunk and [DONE] in a stream, a 500 without.
     r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\", \"stream\": true"));

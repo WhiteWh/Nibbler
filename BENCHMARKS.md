@@ -79,6 +79,8 @@ Nibbler 0.4.3, prefill: reading a prompt of source code     (█ = 200 tok/s)
 - **Settings:** 1M context, 8 slots, the 8-bit conversation cache (kv8), the 8-bit prompt path for every prompt
   (chunks of 16,384 tokens) with its options (16-bit streams, the faster hyper-connection kernels, the chunked GDN
   scan, the two-term 4-bit experts, 16-bit attention), wide copy rounds at 128, Key16, a snapshot every 8,192 tokens.
+  Since 2026-12-20 all of these but the 8-bit conversation cache (and with it the 16-bit attention, which needs it),
+  the 16K chunks and the 8-bit path for prompts under 4,096 tokens are the server's defaults.
 - **Against the run of 2026-12-17** (server 0.4.2, commit 37437a8, the same settings with 4 slots and without the
   faster hyper-connection kernels: 7,688 / 8,020 / 8,047 / 7,867 / 7,783 / 7,247 / 6,618 / 6,242 / 5,875 / 5,093,
   mean 7,048; the 1M prompt in 192.9 s): 2.6 to 9.8 % faster, 5.8 % in the mean. The new kernels alone are worth 2.5
@@ -137,8 +139,8 @@ In the charts below, Nibbler's numbers are these runs.
 2026-12-17. The app's tests sent by a script ([`tools/appbench.py`](tools/appbench.py): the same prompts, request body and figures as the app),
 one test after another, each engine alone on the GPU.
 
-- **Basalt 0.8.0:** its own pack of RadixArk's NVFP4 checkpoint with the DFlash 2 drafter, 1M context, 8 requests at
-  once, 8-bit conversation cache.
+- **Basalt 0.8.0:** its own pack of another NVFP4 checkpoint of the model with the DFlash 2 drafter, 1M context, 8
+  requests at once, 8-bit conversation cache.
 - **llama.cpp b13358:** NVIDIA's NVFP4 checkpoint converted to GGUF (the experts in its NVFP4 type, the rest BF16),
   the DFlash 2 drafter with 4 tokens, 256K context, its default 4 slots. With the drafter it does not start at 512K or
   more in a 64 GB GPU share, so the 512K read ran without it; the 1M read ran out of GPU memory.

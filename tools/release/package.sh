@@ -8,7 +8,7 @@
 # The Linux twin of package.ps1.
 #   tools/release/package.sh                     the build relbuild (tools/release/build-release.sh), into
 #                                                <build root>/release
-#   tools/release/package.sh --build srve --version 0.4.8 --out ~/release
+#   tools/release/package.sh --build srve --version 0.4.10 --out ~/release
 #   --tokenizer-dir <folder>   the checkpoint folder for the smoke test (the fake engine reads tiktoken.model);
 #                              default: NIBBLER_MODEL_DIR, else NIBBLER_MODELS/qwen4-nvfp4
 #   --smoke-port 8089          the smoke test's port;  --no-smoke: no smoke test;  --no-tar: stage only

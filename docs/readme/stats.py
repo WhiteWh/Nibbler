@@ -3,7 +3,8 @@
 # colour as on the dashboard (writing blue, reading orange), and at the bottom NVIDIA's checkpoint (NVIDIA green).
 # The numbers are the user's speed tests: writing 2026-12-17 (server 0.4.2, 37437a8, the speed options; BENCHMARKS.md), new code,
 # and 8 at once 2026-12-17 (server 0.4.2), prefill 2026-12-19 (aad6926, what became 0.4.3, with prompt_hc2); the
-# checkpoint's scores from README "The model files". Change them here and run it again
+# checkpoint's scores from README "The model files" (GPQA) and "Accuracy against the original BF16 model" (KL divergence to BF16 on code, 0.4.2 as
+# served, against llama.cpp's GGUF of the same checkpoint). Change them here and run it again
 # (python docs/readme/stats.py docs/readme/stats.svg).
 import sys
 from xml.sax.saxutils import escape
@@ -23,9 +24,9 @@ TILES = [  # big number, unit, what, detail, series
     ("8,382", "tok/s", "prefill, reading a prompt", "5,582 tok/s at 1M tokens, 1.38x Basalt", "read"),
     ("411", "tok/s", "mean speed of 15 writing tests", "1.9x Basalt, 6.4x llama.cpp", "write"),
 ]
-CHECKPOINT = ("NEW DEFAULT CHECKPOINT", "nvidia/Qwen4-35B-A3B-NVFP4",
+CHECKPOINT = ("THE CHECKPOINT NIBBLER RUNS", "nvidia/Qwen4-35B-A3B-NVFP4",
               "Quantized by NVIDIA with Model Optimizer from Qwen's official Qwen4-35B-A3B · Apache 2.0")
-SCORES = [("86.7", "GPQA Diamond", "BF16 model: 86.5"), ("3.7262", "mean NLL, nats", "RadixArk: 3.7257")]
+SCORES = [("86.7", "GPQA Diamond", "BF16 model: 86.5"), ("0.0275", "KLD to BF16, code", "llama.cpp: 0.0299")]
 SERIES = {"write": "#338ced", "read": "#e76624"}   # src/server/dashboard.html --write, --read
 NVIDIA, NEUTRAL = "#76b900", "#9c9c9c"
 BAND, SURFACE, INK, INK2 = "#111111", "#191919", "#efefef", "#9c9c9c"
@@ -43,7 +44,7 @@ def card(s, x, y, w, h, accent):
 
 label = ("Nibbler: " + "; ".join(" ".join(p for p in (a, b, c) if p) for a, b, c, _ in INFO) + ". Speeds: "
          + "; ".join(f"{n} {u} {w}" for n, u, w, _, _ in TILES) + f". {CHECKPOINT[1]}, NVIDIA's NVFP4 checkpoint, "
-         "Nibbler's default: GPQA Diamond 86.7 (BF16 86.5), mean NLL 3.7262 nats (RadixArk 3.7257)")
+         "the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)")
 s = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
      f'aria-label="{escape(label)}">']
 s.append(f'<rect width="{W}" height="{H}" rx="14" fill="{BAND}"/>')

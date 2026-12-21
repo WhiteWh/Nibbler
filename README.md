@@ -2,82 +2,27 @@
 
 **Streams 4-bit weights at memory speed.**
 
-Nibbler is a high-performance, lightweight inference server for **Qwen4-35B-A3B**, a coding model, in NVIDIA's 4-bit
-NVFP4 format. It is written from scratch in C++ and CUDA for the **NVIDIA RTX / DGX Spark** platform, and it does one
-thing: run this one model on this one chip as fast as the memory can deliver its weights. It runs on **Windows** (the
-RTX Spark N1X laptops) and on **Linux** (the NVIDIA DGX Spark, whose GB10 is the same chip).
+Nibbler is an inference server for one model on one chip. It runs **Qwen4-35B-A3B**, a coding model, from NVIDIA's
+own 4-bit NVFP4 checkpoint, with the **DFlash 2** drafter. It is written from scratch in C++ and CUDA for the
+**NVIDIA RTX / DGX Spark**: the RTX Spark N1X laptops under Windows 11 on Arm, and the DGX Spark, whose GB10 is the
+same chip, under Linux. A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte.
+
+On the RTX Spark laptop it writes new code at 220-260 tokens a second and rewrites a file at up to 1,250. That is
+faster than every other engine we have measured for this model on that laptop ([Speed](#speed)). The server is an
+8 MB download: one program, with no Python, no runtime and no CUDA libraries to install. It loads the model in 10 to
+15 seconds (the model itself is a separate 45 GB download). It is made for coding agents, and it runs entirely on your
+machine, with no cloud and no account.
+
+**To run it,** check that your machine has this chip ([Requirements](#requirements)), then install it
+([Install](#install)):
+
+- **Windows:** unpack the release zip and double-click its installer, or let the optional
+  [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) set up the server and the model for you.
+- **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`.
 
 <p align="center">
-  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, now Nibbler&#39;s default: GPQA Diamond 86.7 (BF16 86.5), mean NLL 3.7262 (RadixArk 3.7257)" width="100%">
+  <img src="docs/readme/stats.svg" alt="Qwen4 NVFP4 on the RTX Spark (Windows) and DGX Spark (Linux), 64 or 128 GB; 1,249 tok/s rewriting a C++ file, 575 tok/s editing a file, 264 tok/s writing new code, 572 tok/s with 8 requests at once, 8,382 tok/s prefill at its fastest, 411 tok/s mean speed of 15 writing tests; nvidia/Qwen4-35B-A3B-NVFP4, NVIDIA&#39;s NVFP4 checkpoint, the one Nibbler runs: GPQA Diamond 86.7 (BF16 86.5), KL divergence to BF16 on code 0.0275 (llama.cpp 0.0299)" width="100%">
 </p>
-
-- **Fast.** 220-260 tokens a second on new code and up to 1,250 rewriting a file. It writes code faster than every
-  other engine we have measured for this model on the RTX Spark laptop ([Speed](#speed)).
-- **Lightweight.** The whole server is an 8 MB download: one program, with no Python, no runtime and no CUDA
-  libraries to install. It loads the model in 10 to 15 seconds. (The model itself is a separate 45 GB download.)
-- **Measured against the original model.** Against Qwen's original BF16 model, run by llama.cpp, Nibbler's output
-  differs by a mean KL divergence of 0.064 on prose and 0.027 on code, with 89.8 % and 95.7 % the same most likely
-  token. That is closer than llama.cpp gets with the same NVIDIA NVFP4 weights (0.076 and 0.030). The experts are read
-  exactly as NVIDIA shipped them, and every other saving has to pass a quality gate. Most of the distance is NVIDIA's
-  4-bit format itself ([Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model)).
-- **Made for coding agents.** It speaks the OpenAI and Anthropic APIs, with tool calls, thinking, pictures, videos
-  (with FFmpeg installed), a context of up to 1M tokens, several requests at once and a cache for long conversations ([Features](#features)).
-- **Yours alone.** It runs entirely on your machine, with no cloud and no account, and it answers only this computer
-  unless you open it to your network.
-- **Windows and Linux.** The same server, the same APIs and settings on both: a zip with an installer for Windows 11
-  on Arm, a tar.gz with an installer and a systemd service for DGX OS ([Install](#install)).
-
-> **New: NVIDIA's own checkpoint.** Nibbler now runs
-> **[nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4)**, which NVIDIA quantized from
-> Qwen's official Qwen4-35B-A3B. It is the default for new installations, and on Nibbler's quality set it scores the
-> same as the RadixArk checkpoint Nibbler was built on ([The model files](#the-model-files)).
-
-> **New in 0.4.8: many agents keep their conversations, Linux starts a few seconds sooner** (from a DGX Spark owner's
-> runs, [issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)).
-> - When the conversation cache is full, older versions of a conversation (an agent's turn branches off the one
->   before) are dropped before other agents' current conversations. `/metrics` `engine.cache` says why it drops one.
-> - On Linux the memory for the weights is pinned while the model is read (3-4 s faster per start on a GB10);
->   `NIBBLER_PIN_OVERLAP=0` pins first, as in 0.4.7.
->
-> **New in 0.4.7: 64 GB machines, many agents, faster Linux starts.**
-> - **64 GB:** the CUDA graphs no longer take an extra 0.87 GiB of thread stack, and `--plan` now counts the graphs
->   and the driver's headroom, so it says "does not fit" before a start instead of failing during it. The share advice
->   stays within the NVIDIA app's cap (3/4 of installed memory: 48 GB on 64). A 64 GB Surface Laptop Ultra runs
->   pictures, 80K tokens of context and 140-200 tok/s ([docs/memory.md](docs/memory.md)).
-> - **Many agents:** more resume points by default (8 per slot), on Linux a conversation cache that holds every
->   slot's context (up to 64 GiB), `--prompt-slice-ms` for agents' first tokens, cache counts in `/metrics`
->   ([docs/linux.md](docs/linux.md#many-agents-long-contexts)).
-> - **Linux starts:** the ~20 GiB of pinned memory is made by several threads (4-5x faster under WSL), and the start
->   log says where the time goes ([docs/linux.md](docs/linux.md#start-time-and-pinned-memory)).
-> - `cache_prompt: false` now reads cold and keeps nothing, as in llama.cpp.
->
-> Since 0.4.6 the Linux build uses CUDA 13.0, so a DGX Spark runs Nibbler on DGX OS's own driver 580
-> ([Linux (DGX Spark)](#linux-dgx-spark)). Three DGX Spark owners have run Nibbler; one ran the 0.4.7 package as
-> downloaded on the stock driver 580 and every check passed ([issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)).
-> More reports are welcome ([test page](docs/linux-spark-tests.md)).
-
-Nibbler serves **Qwen4-35B-A3B** (the 4-bit NVFP4 checkpoint) with the **DFlash 2** drafter, and nothing else. It
-is built for **one chip**: the NVIDIA N1X of the Surface Laptop Ultra (Blackwell GPU, sm_121a, 48 SMs, 128 GB
-LPDDR5X that the GPU and the system share), which is also the GB10 of the DGX Spark. It has no portability layer, no
-fallbacks and no "if the GPU supports" branches. Every kernel is written for this chip, and every trick is kept only
-if a measurement on it says it pays.
-
-The server is **our own code** where the speed is: about 47,000 lines of C++23 and CUDA, built on the C++ standard
-library, the CUDA runtime and the system's own calls (the Win32 API on Windows, POSIX and libcurl on Linux), with no
-Python. Every GPU kernel is our own, the vision tower's
-included. The one library by others in the server is stb_image, which decodes pictures (see [License](#license)).
-Other engines (Basalt, Strata, llama.cpp) and the reference PyTorch model were read to understand the model, never
-copied.
-
-A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbler eats them at memory speed.
-
-**Want to run it?** You need a machine with this chip ([Requirements](#requirements)). Then ([Install](#install)):
-
-- **Windows, the server on its own:** unpack the release zip and double-click its installer. It needs nothing else.
-- **Windows, with the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App):** an optional Windows app that
-  sets up the server and the model for you and starts and stops it with one click.
-- **Linux (DGX Spark):** unpack the release tar.gz and run `./install.sh`. Stock DGX OS 7 with its driver 580 is
-  enough. No `sudo` for the install, no Docker.
 
 ## Contents
 
@@ -89,14 +34,15 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 - **Run it:** [Requirements](#requirements) · [Install](#install) · [API compatibility](#api-compatibility) ·
   [Pictures and video](#pictures-and-video)
 - **Work on it:** [Running it from the repository](#running-it-from-the-repository) ·
-  [Repository map](#repository-map) · [License](#license)
+  [Repository map](#repository-map) · [Contributing](#contributing) · [License](#license)
 
 ## Features
 
 **Speed and quality**
 
-- **Fast on the RTX / DGX Spark** (measured on the RTX Spark laptop): 220-260 tok/s writing new code, 540-1,250 tok/s rewriting or editing a file with wide copy
-  rounds on (520-830 without), 130-160 tok/s writing prose, 7,600-8,400 tok/s prefill (reading the prompt) up to 128K tokens and 5,582 at 1M ([Speed](#speed)).
+- **Fast at every task** (measured on the RTX Spark laptop): 540-1,250 tok/s rewriting or editing a file with wide
+  copy rounds on (520-830 without), 130-160 tok/s writing prose, 7,600-8,400 tok/s prefill (reading the prompt) up to
+  128K tokens and 5,582 at 1M ([Speed](#speed)).
 - **Speculative decoding, chosen every round:** the DFlash 2 drafter guesses 7 tokens, or prompt lookup up to 31 when
   the answer copies the prompt (up to 127 once a copy is confirmed, with wide copy rounds on). Sampled requests use
   speculative sampling.
@@ -104,8 +50,8 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 - **Conversation cache:** an agent sends its whole conversation with every request; Nibbler reads only the new
   tokens, for several conversations at once.
 - **Quality checked:** every 4-bit or 8-bit shortcut passes a gate against the same model run without shortcuts
-  ([Fast without shrinking the model](#fast-without-shrinking-the-model)), and the whole server is measured against
-  Qwen's original BF16 model on a third-party engine
+  ([Fast without shrinking the model](#fast-without-shrinking-the-model)). Measured against Qwen's original BF16
+  model on a third-party engine, the whole server is closer to it than llama.cpp is with the same NVIDIA weights
   ([Accuracy against the original BF16 model](#accuracy-against-the-original-bf16-model)).
 
 **For coding agents**
@@ -117,10 +63,8 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 - **Thinking under control:** reasoning effort `off`, `low`, `high` or `xhigh`, thinking budgets, and a thinking that
   runs too long or in a loop is wrapped up so the model still answers.
 - **Tool calls,** forced ones too. A client that shuffles its tools between requests keeps its cached prompt.
-- **Images and video:** pictures (JPEG, PNG, BMP, GIF and more) in all three chat APIs, video when FFmpeg is on the
-  PATH. The model's vision tower reads a 1024 x 1024 picture in about 0.1 s; a picture sent again comes from a
-  cache. Text is read and written as fast as without image support
-  ([Pictures and video](#pictures-and-video)).
+- **Images and video:** pictures in all three chat APIs, video when FFmpeg is on the PATH. Text is read and written
+  as fast as without image support ([Pictures and video](#pictures-and-video)).
 
 **Seeing what it does**
 
@@ -133,7 +77,7 @@ A [*nibble*](https://en.wikipedia.org/wiki/Nibble) is 4 bits, half a byte. Nibbl
 
 - **One-click install** on Windows: checks the machine, downloads and verifies the model, resumes broken downloads,
   can start with Windows, and has an uninstaller ([Install](#install)).
-- **LAN access** with an API key, if you want it.
+- **LAN access** with an API key, if you want it. Otherwise the server answers only this computer.
 
 ## Speed
 
@@ -212,7 +156,10 @@ The full run:
   the 8-bit path with all its options ([Benchmarks](BENCHMARKS.md) has the reads at every length, and the run of
   2026-12-17 without the new kernels: 7,048 in the mean against 7,454 now). Rewrites and edits gain from wide copy rounds; new code, tests and
   thinking never take a wide pass, and their differences from the defaults run are within the run-to-run noise below.
-- **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots.
+- **Nibbler RTX Spark, defaults:** 2026-12-10, master 114d7d9, server defaults, 192K context, 8 slots. Since
+  2026-12-20 the server's defaults hold the speed options of the first column but the 8-bit conversation cache (wide
+  copy rounds at 128, Key16, the gate-passed prompt options, snapshots every 8,192 tokens of a long read); this column
+  is the defaults of then.
 - **Nibbler DGX Spark:** 2026-12-20, a DGX Spark design, an ASUS Ascent GX10 (GB10, 128 GB, DGX OS 7.6.0, driver 580.178.04 / CUDA
   13.0), server 0.4.8 built from source with `build.sh` (commit 20a64c6), the installer's model files (NVIDIA's
   checkpoint, the DFlash 2 drafter, the w4 side file), server defaults with 1M context and 8 slots (the KV pool sized
@@ -221,8 +168,8 @@ The full run:
   run of the Linux test page (0.4.5, defaults: 8 slots, 192K context) gave writing C++ 176 tok/s, reading 4K / 32K 5,760 / 5,846 tok/s and four requests at once
   375 tok/s, other prompts than the table's; another user's own CUDA 13.0 build of 0.4.5 on the stock driver 580
   gave 194.6, 6,226 / 6,282 and 374 tok/s ([docs/linux.md](docs/linux.md#the-first-run-on-a-dgx-spark)).
-- **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of RadixArk's
-  NVFP4 checkpoint with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. Its prefill is
+- **Basalt 0.8.0:** the fastest engine for this model on this machine before Nibbler. Its own pack of another
+  NVFP4 checkpoint of the model with the DFlash 2 drafter, 1M context, 8 requests at once, 8-bit conversation cache. Its prefill is
   close to Nibbler's up to 256K: Nibbler is faster at every length but 8K, by 3 to 5 % at 4K and from 64K to 256K and
   by 13 to 16 % at 16K, 32K and 512K; at 1M it reads 5,582 against 4,051 tok/s. Basalt is 1 % faster at 8K (8,348
   against 8,246). Nibbler writes faster in every test, 1.4 to 3.5 times as fast.
@@ -279,7 +226,7 @@ Distance from the BF16 model: mean KL divergence, lower is closer     (code, █
 - **Reading a prompt is closer than writing** (0.0535 against 0.0637 on prose). Prompts of 4,096 tokens and more are
   read on the 8-bit path, whose dense matrices are 8-bit, with the two-term 4-bit expert inputs; writing uses the
   4-bit dense matrices, which read fewer bytes per token.
-- **The 8-bit conversation cache (`--kv8`, an option that holds twice the context in the same memory) changes
+- **The 8-bit conversation cache (`--kv8`, on by default since 2026-12-20, holds 1.86x the context in the same memory) changes
   nothing measurable at these lengths:** 0.0639 against 0.0637 on prose, 0.0274 against 0.0275 on code. Its effect at
   long contexts is not measured here.
 
@@ -328,9 +275,12 @@ the most likely next token is the BF16 model's; Δp is the change in the probabi
   dense side file, as the installer sets them up.
   - *Writing (as served):* exactly the precision groups the server uses by default (gdn, attn_q, attn_k, attn_o,
     shared, hc, head, moe_y, moe_a8, dense_a8, dense_w4), each position computed the way decoding computes it.
-  - *With `--kv8`:* the same plus the 8-bit conversation cache, an option that is off by default.
-  - *Reading a prompt:* the same groups computed the way prompts of 4,096 tokens and more are read (the 8-bit prompt
-    path with the two-term 4-bit expert inputs, both on by default).
+  - *With `--kv8`:* the same plus the 8-bit conversation cache, an option that was off by default in 0.4.2 (on since
+    2026-12-20; `--no-kv8` off).
+  - *Reading a prompt:* the same groups computed the way prompts of 4,096 tokens and more were read by 0.4.2 (the
+    8-bit prompt path with the two-term 4-bit expert inputs, both on by default). Since 2026-12-20 the prompt
+    options that passed the gate (16-bit streams, the chunked scan, the faster hyper-connection kernels) are on by
+    default too; this table was measured without them.
   - *Without its own shortcuts:* NVIDIA's checkpoint as shipped, the experts in NVFP4 and everything else in BF16,
     with Nibbler's kernels: the reference of Nibbler's own quality gate.
 - **llama.cpp's candidate.** llama.cpp b13358 with NVIDIA's checkpoint converted to GGUF by its own converter (the
@@ -387,10 +337,14 @@ that costs in answer quality.
   tokens as without drafts, sampled answers follow the same distribution (speculative sampling).
 - **Speed-ups that should change nothing are tested to change nothing.** Kernel rewrites, wide copy rounds, the
   16-bit index copy and the conversation cache are checked bit for bit against the plain path.
-- **What does cost precision is opt-in and documented.** A few options for faster prompt reading trade a little
-  precision; they are off by default, and their measured cost is written next to them. One is on by default because
-  it moves long prompts *closer* to the model without shortcuts: the two-term 4-bit expert inputs for prompts of 4,096
-  tokens and more (KL divergence 0.0115 against 0.0185 without it, and reading about 4-5 % faster).
+- **What does cost precision is gated and documented.** A few options for faster reading of prompts of 4,096 tokens
+  and more trade a little precision: 16-bit inner streams, the chunked linear-attention scan, the faster
+  hyper-connection kernels and, with the 8-bit cache, 16-bit attention weights. Each passed the quality gate in the
+  prompt form on its own, and since 2026-12-20 they are on by default (each can be turned off: `--no-prompt-r16`,
+  `--no-prompt-gdnc`, `--no-prompt-hc2`, `--no-prompt-a16`); their measured cost is written next to them in
+  [src/engine](src/engine/README.md). Writing (decoding) keeps its own form. The two-term 4-bit expert inputs for those
+  prompts were on by default before, because they move long prompts *closer* to the model without shortcuts (KL
+  divergence 0.0115 against 0.0185 without them, and reading about 4-5 % faster).
 
 The speed comes from engineering for one chip instead: kernels that stream the 4-bit weights at the GPU's read
 ceiling, one CUDA graph per round with no idle gaps, the 16-bit layers trimmed to 4 or 8 bits only where the gate
@@ -509,22 +463,20 @@ The bounds, what the shipped set measures against them and the ideas the gate tu
 
 ## Requirements
 
-Nibbler runs on the **RTX / DGX Spark** chip: Windows on the RTX Spark laptops, Linux on the DGX Spark. It has been
-tested on exactly one machine, the **Surface Laptop Ultra (RTX Spark) with 128 GB**, and every number on this page
-comes from it. The DGX Spark and other RTX Spark machines have the same chip and may run it too, but none of them has
-been tried yet.
+Nibbler is developed and tested on a **Surface Laptop Ultra (RTX Spark) with 128 GB**. The numbers on this page were
+measured there unless they name another machine. Other machines with the same chip may run it too; this table shows
+which ones have so far.
 
 | Machine | 128 GB | 64 GB |
 | --- | --- | --- |
 | Surface Laptop Ultra (NVIDIA RTX Spark N1X) | **tested** | **run by one user** (0.4.5, small settings: below) |
 | Other RTX Spark (N1X) laptops | not tested | not tested, could work |
-| NVIDIA DGX Spark (GB10) | **run by three users** (the Linux version, [docs/linux.md](docs/linux.md)); the 0.4.7 package as downloaded on the stock driver 580: every check passed (one GB10, [issue #6](https://github.com/HelgeMagnusKeck/Nibbler/issues/6)); more reports welcome: [test page](docs/linux-spark-tests.md) | - |
+| NVIDIA DGX Spark (GB10) | **run by three users** with the Linux version ([Linux (DGX Spark)](#linux-dgx-spark)) | - |
 
 **What every machine needs:**
 - **Windows 11 on Arm, or DGX OS on the DGX Spark.** Nibbler is a Windows program (Win32 API, MSVC Arm64) with a Linux
-  version of the same server (GCC, aarch64). The Linux version is built and tested in WSL 2 on the laptop and has not
-  been run on a DGX Spark: [docs/linux.md](docs/linux.md). The points below describe Windows; on Linux there is no GPU
-  memory share to set.
+  version of the same server (GCC, aarch64), built and tested in WSL 2 on the laptop ([docs/linux.md](docs/linux.md)).
+  The points below describe Windows; on Linux there is no GPU memory share to set.
 - **The N1X or GB10 chip:** the Blackwell GPU with compute capability 12.1 (sm_121a) and 48 SMs. The kernels are
   written for exactly this GPU, with no fallbacks for any other.
 - **At least 32 GB of GPU memory.** On these machines the GPU's memory is a share of the main memory, set in
@@ -552,6 +504,8 @@ been tried yet.
   since 2026-12-20 (the graphs take 0.1 GB at such a start instead of 1 GB, and `--plan` counts them and 1 GB of
   headroom for the driver), tested on the 128 GB laptop with its share held down to look like a 48 GB one and, with
   server 0.4.8, on the user's 64 GB machine (plan `ok`, 0.67 GB to spare, start in 7.7 s). The installer checks for 128 GB; `Install Nibbler.cmd -MinRamGB 60` lets a 64 GB machine through.
+  `--ngram-ssd` (settings.json `"ngramSsd": true`) keeps the 19 GB n-gram table on the SSD instead: with `--tables-gpu`
+  the same start fits a 32 GB share, for writing about 9 % and long reads about 15 % slower.
   What every option costs, and the 64 GB settings: [docs/memory.md](docs/memory.md).
 - **NVIDIA driver 616.41** or newer (on the DGX Spark: 580 or newer, for CUDA 13.0; DGX OS 7 ships it).
 - **50 GB of free disk space**, and the internet for the 45 GB model download.
@@ -579,13 +533,13 @@ The server runs without the app. Download `Nibbler-<version>-win-arm64.zip` from
 - It downloads the model files from Hugging Face, at the exact versions Nibbler was tested with, and checks every
   file by its SHA-256. The checkpoint and the drafter come from their original repositories, Nibbler's 4-bit dense
   layers from [their own](https://huggingface.co/HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler).
-- It offers two checkpoints, NVIDIA's by default ([The model files](#the-model-files)).
+- The checkpoint is NVIDIA's ([The model files](#the-model-files)).
 - Downloads run through Windows BITS: a download that stops resumes when you run the installer again.
 - Running it again repairs or updates an installation and keeps model files that are already right.
 
 ### Linux (DGX Spark)
 
-Run by three DGX Spark owners so far (0.4.5, below); [please test it](docs/linux-spark-tests.md) if you can.
+If you have a DGX Spark, [please test it](docs/linux-spark-tests.md): every report helps.
 
 **The driver: stock DGX OS 7 is enough.** Since 0.4.6 Nibbler for Linux is built with CUDA 13.0, which DGX OS 7's
 driver 580 runs; a newer driver runs it too. No driver upgrade by hand, no change to Secure Boot. `nvidia-smi` shows
@@ -609,8 +563,7 @@ cd Nibbler-<version>-linux-arm64
   is missing.
 - It installs into `~/.local/share/nibbler`, for your user: no `sudo`, nothing system-wide, no Docker.
 - It downloads the same model files as the Windows installer and checks every one by its SHA-256; a download that
-  stops resumes when you run it again. `--source <folder>`, `--model-dir <folder>` and `--checkpoint` work as on
-  Windows.
+  stops resumes when you run it again. `--source <folder>` and `--model-dir <folder>` work as on Windows.
 - It writes a systemd user service and asks whether Nibbler should start with your session.
 - To have that service start with the machine and keep running after you log out (lingering):
   `sudo loginctl enable-linger $USER`.
@@ -625,10 +578,8 @@ cd Nibbler-<version>-linux-arm64
 ```
 
 The server listens on `http://127.0.0.1:8085`, with the same APIs, dashboard and `settings.json` keys as on Windows.
-Linux and the GPU share the DGX Spark's 128 GB, so there is no GPU memory share to set. Video needs FFmpeg on the
-PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep the model files. The
-Nibbler App (0.3.3 or newer) runs on Linux arm64 too and can install the server there. Everything else, and the
-differences from Windows: [docs/linux.md](docs/linux.md). Several coding agents with long conversations at once:
+Video needs FFmpeg on the PATH (`sudo apt install ffmpeg`). `uninstall.sh` removes it again and asks whether to keep
+the model files. Everything else, and the differences from Windows: [docs/linux.md](docs/linux.md). Several coding agents with long conversations at once:
 [docs/linux.md, "Many agents, long contexts"](docs/linux.md#many-agents-long-contexts) (`snapStride`, `snapshots`,
 `kv8`, `kvGib`, `promptSliceMs`).
 
@@ -653,25 +604,28 @@ that holds other `*.safetensors` files is refused, because the server would load
 `settings.json` (`"modelDir"`); the app's setup offers the same choice, and `-NoModelDir` goes back to the install
 folder. The drafter and Nibbler's dense layers (1.5 GB) always stay in the install folder.
 
+**Without the dense W4 side file:** the side file (`models\w4\dense-nvfp4.safetensors`, 0.8 GB) holds Nibbler's own
+4-bit values of the dense layers; with it writing was 13-20 % faster in the measurement that made it the default
+(2026-12-09: one request 155 -> 186 tok/s, four at once 350 -> 394). It is your choice: `Install Nibbler.cmd -NoW4`
+does not download it and writes `"w4": false` to `settings.json`, and the server then starts with `--no-w4` (the dense
+layers in 8-bit from the checkpoint, and without the 8-bit prompt path's options). A side file already there stays,
+so `-W4` turns it on again without a download (and downloads it when it is missing). Without either option the
+setting is kept; a first install asks, yes by default. The Nibbler app's setup offers the same switch, and on Linux
+`install.sh --no-w4` / `--w4` do the same.
+
 **Uninstall:** Start Menu → Nibbler → Uninstall Nibbler. It asks whether to keep the model files. A model folder of
 your own is never touched.
 
 ### The model files
 
-The installer and the app download the model from Hugging Face. Two checkpoints are offered, with the same 124,267
-tensors:
+The installer and the app download the model from Hugging Face: NVIDIA's checkpoint
+([nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), 4 files, 43.7 GB), which NVIDIA
+quantized from Qwen's official Qwen4-35B-A3B with its Model Optimizer (Apache 2.0). NVIDIA's own evaluation puts its
+NVFP4 level with the BF16 model (GPQA Diamond 86.7 vs 86.5).
 
-- **NVIDIA's** ([nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), the default), which
-  NVIDIA quantized from Qwen's official Qwen4-35B-A3B with its Model Optimizer (Apache 2.0);
-- **RadixArk's** ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)), the
-  checkpoint Nibbler was built on, used until 0.3.0.
-
-Everything outside the routed experts is the same bytes in both; they differ only in how the experts' 4-bit weights
-were rounded. So the same kernels read the same bytes per token for both, and on Nibbler's quality set they score the
-same within the noise (mean NLL 3.7262 vs 3.7257 nats on the prompts, 0.8689 vs 0.8691 on the answers). NVIDIA's own
-evaluation puts its NVFP4 level with the BF16 model (GPQA Diamond 86.7 vs 86.5).
-
-An installation keeps the checkpoint it has; `install.ps1 -Checkpoint nvidia|radixark` (or the app's setup) switches.
+Earlier versions also offered another NVFP4 checkpoint of the model (11 files). It is no longer supported. Run on an
+installation that has it, the installer (and the app's setup) downloads NVIDIA's in its place and then removes the
+old files from Nibbler's folder; a model folder of your own that holds them is refused and left as it is.
 
 ## API compatibility
 
@@ -767,7 +721,8 @@ the first IPv4 address of a network adapter that is up), `-PromptK8 on|off` and 
 4 to 16 GiB, whatever the GPU share has free, and less than 4 when even that does not fit), `-Models <folder>` (a
 models folder such as an installation's `%LOCALAPPDATA%\Nibbler\models`), `-ModelDir <folder>` (the checkpoint's own
 folder, when it is not `qwen4-nvfp4` in the models folder) and `-W4File <file>` (another dense W4 side file; an
-installation reads `modelDir` and `w4File` from its settings.json, as the Nibbler app does). The model loads in about
+installation reads `modelDir` and `w4File` from its settings.json, as the Nibbler app does), `-NoW4` (without the
+side file: `--no-w4`; installed: settings.json `"w4": false`). The model loads in about
 10-15 s. `nibbler.exe` itself also takes `--no-vision`, `--image-max-pixels` (default 4,194,304),
 `--image-cache-mib` (default 512) and `--no-image-fetch` (no downloads: picture URLs are refused).
 `-SnapStride`, `-Snapshots` and `-PromptSliceMs` (`--prompt-slice-ms`: how long a prompt read goes on between two
@@ -782,6 +737,7 @@ rounds of the requests that are writing) are for many agents at once
 | `NIBBLER_PROMPT_K8_MIN` | `4096` | Reads shorter than this use the 4-bit path. `0`: 8-bit for every read. |
 | `NIBBLER_HEAD_APPROX` | `128` | Top tokens the output head computes exactly after its NVFP4 screen. |
 | `NIBBLER_SPEC` | sampled: `rs` | `match` gives seed-repeatable sampled text instead of speculative sampling. |
+| `NIBBLER_CALL_GUARD` | `1` | With tools in the request: when the model writes `<tool_call>` without the line break before `<function=`, the server writes the right start itself, so the client gets a readable call instead of text (about 75 ms where it fires, nothing otherwise). `0`: off. |
 | `NIBBLER_STAGE2` | serving set | The precision groups in use. `nibbler-run` uses the serving set too; other test programs need it given explicitly. |
 
 **Making the release zip:** `tools\release\build-release.ps1`, then `tools\release\package.ps1`.
@@ -818,11 +774,17 @@ build.cmd, build.sh   the Windows and the Linux build
 Platform code is a pair, `#ifdef _WIN32` and `#else`, or a `<name>_linux.cpp` beside the Windows file; small shared
 Linux calls are in `src/sys/linux.h`.
 
+The server is about 47,000 lines of C++23 and CUDA, built on the C++ standard library, the CUDA runtime and the
+system's own calls (the Win32 API on Windows, POSIX and libcurl on Linux), with no Python. Every GPU kernel is our
+own, the vision tower's included.
+
 The house rules:
-- this chip only (the N1X laptop under Windows, the DGX Spark's GB10 under Linux);
+- this chip only (the N1X laptop under Windows, the DGX Spark's GB10 under Linux): no portability layer, no fallbacks
+  and no "if the GPU supports" branches;
 - our own code, and code by others only under a license that keeps Nibbler MIT and where it pays (today stb_image
-  and FFmpeg, both for the image support, see below);
-- references are read, never copied;
+  and FFmpeg, both for the image support, see [License](#license));
+- references are read, never copied: other engines (Basalt, Strata, llama.cpp) and the reference PyTorch model were
+  read to understand the model;
 - one copy of every weight;
 - every test about a minute at most;
 - every claim measured.

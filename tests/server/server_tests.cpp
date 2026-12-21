@@ -1,6 +1,7 @@
 // server_tests.cpp - the server's tests: the HTTP API with the FakeEngine, over real sockets.
 // usage: server_tests [model dir] [golden] [routes] [errors] [stream] [cancel] [parallel] [curl] [dialects] [details]
-//        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [fetch] [modelview] [salt] [nocache]
+//        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [fetch] [modelview] [salt] [nocache] [prediction]
+//        [divergence]
 //        (none: all)
 #include "src/model/devdirs.h"
 #include <cstring>
@@ -12,8 +13,8 @@ int main(int argc, char** argv) {
     using namespace fp4::server::test;
     const char* names[] = {"golden", "routes",  "errors", "stream", "cancel",   "parallel", "curl",
                            "dialects", "details", "order", "think", "security", "curl2", "agents", "dashboard", "vision",
-                           "fetch", "modelview", "salt", "nocache"};
-    constexpr int kSections = 20;
+                           "fetch", "modelview", "salt", "nocache", "prediction", "divergence"};
+    constexpr int kSections = 22;
     bool want[kSections] = {};
     bool any = false;
     std::string model = ::fp4::model::dev_model_dir();
@@ -54,6 +55,8 @@ int main(int argc, char** argv) {
     if (want[17]) test_model_view(tok);
     if (want[18]) test_cache_salt(tok);
     if (want[19]) test_cache_prompt(tok);
+    if (want[20]) test_prediction(tok);
+    if (want[21]) test_cache_divergence(tok);
     std::printf("server_tests: %lld checks, %lld failed (%.1f s)\n", g_tally.checks, g_tally.fails, (now_ms() - t0) / 1000);
     return g_tally.fails == 0 ? 0 : 1;
 }

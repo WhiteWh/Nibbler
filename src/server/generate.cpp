@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -28,6 +29,8 @@ namespace {
 constexpr int32_t kImEnd = 248046;
 constexpr int32_t kEndOfText = 248044;
 constexpr int32_t kThinkEnd = 248069;
+constexpr int32_t kToolCall = 248058;   // <tool_call>
+constexpr int32_t kNewline = 198;       // "\n": what follows <tool_call> in the call format
 constexpr int32_t kImagePad = 248056;
 constexpr int32_t kVideoPad = 248057;
 constexpr int kMaxStops = 4;
@@ -43,6 +46,73 @@ struct Fail {
     std::string code;
     std::string param;
 };
+
+// Lever 47 (src/server/README.md "Cache divergence"): NIBBLER_CACHE_TRACE=1 logs a line for every engine pass whose
+// prompt left the cached conversation it continues before the point the model's own text reached. Off by default:
+// the snippets are conversation text, for the local log only.
+bool cache_trace_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_CACHE_TRACE");
+        return e && *e && e[0] != '0';
+    }();
+    return on;
+}
+
+// ids as text for one line of the log: newlines, tabs, quotes and other controls escaped, media cells as <media>;
+// `tail`: keep the end (at most `max` bytes, cut at a character's start) instead of the start
+std::string log_snippet(const text::Tokenizer& tok, std::span<const int32_t> ids, size_t max, bool tail) {
+    std::string raw;
+    for (size_t i = 0; i < ids.size();) {   // runs of text ids decoded at once: a character split over ids stays whole
+        size_t j = i;
+        while (j < ids.size() && ids[j] >= 0 && ids[j] < tok.vocab_size()) ++j;
+        if (j > i) tok.decode(ids.subspan(i, j - i), raw);
+        if (j < ids.size()) raw += "<media>", ++j;
+        i = j;
+    }
+    if (raw.size() > max) {
+        size_t cut = tail ? raw.size() - max : max;
+        while (cut > 0 && cut < raw.size() && (static_cast<unsigned char>(raw[cut]) & 0xC0) == 0x80) tail ? ++cut : --cut;
+        raw = tail ? raw.substr(cut) : raw.substr(0, cut);
+    }
+    std::string out;
+    for (char ch : raw) {
+        switch (ch) {
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        default:
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof b, "\\x%02x", static_cast<unsigned char>(ch));
+                out += b;
+            } else {
+                out += ch;
+            }
+        }
+    }
+    return out;
+}
+
+void log_divergence(const text::Tokenizer& tok, std::string_view request, SlotId sid, int pass, const Finish& f) {
+    const CacheDivergence& d = f.divergence;
+    if (d.ideal < 0 || !cache_trace_on()) return;
+    const std::span<const int32_t> cached(d.cached.data(), static_cast<size_t>(d.cached_n));
+    const std::span<const int32_t> fresh(d.fresh.data(), static_cast<size_t>(d.fresh_n));
+    const auto b = static_cast<size_t>(d.before_n);
+    const std::string before = log_snippet(tok, cached.first(std::min(b, cached.size())), 24, true);
+    const std::string was = log_snippet(tok, cached.subspan(std::min(b, cached.size())), 40, false);
+    const std::string now = log_snippet(tok, fresh.subspan(std::min(b, fresh.size())), 40, false);
+    std::fprintf(stderr,
+                 "nibbler: cache divergence: request %.*s pass %d (engine id %llu, slot %d): ideal %d, differs at %d "
+                 "(%s, conversation prompt %d), resumes at %d, cached text ends at %d in the new prompt: %d tokens read "
+                 "again; at \"%s|\": cached \"%s\" new \"%s\" (ids %d / %d)\n",
+                 static_cast<int>(request.size()), request.data(), pass, static_cast<unsigned long long>(sid), f.slot,
+                 d.ideal, d.at, d.at >= d.prompt ? "in its last reply" : "in the history", d.prompt, d.resume, d.end,
+                 d.lost, before.c_str(), was.c_str(), now.c_str(), b < cached.size() ? cached[b] : -1,
+                 b < fresh.size() ? fresh[b] : -1);
+}
 
 std::string show(const json::Value& v) {
     std::string s;
@@ -63,12 +133,31 @@ struct Params {
     bool budget_explicit = false;  // a budget field was sent (a value <= 0 opts out of the answer room)
     std::string cache_salt;        // the conversation cache shares cells only between requests with the same salt
     bool cache_prompt = true;      // llama.cpp's cache_prompt: false reads the whole prompt cold and keeps nothing
+    std::string prediction;        // OpenAI's prediction content (empty: none or unreadable)
 };
 
 bool fail(Fail& f, std::string message, std::string param = {}) {
     f.message = std::move(message);
     f.param = std::move(param);
     return false;
+}
+
+// OpenAI's predicted outputs: {"type": "content", "content": "<text>" | [{"type": "text", "text": "..."}, ...]}. Only
+// a speed hint (lookup drafts), so a shape this does not know is ignored rather than refused; text parts are joined.
+std::string read_prediction(const json::Value& r) {
+    const json::Value* pr = r.find("prediction");
+    if (!pr || !pr->is_object()) return {};
+    if (const json::Value* t = pr->find("type"); t && !t->is_null() && !(t->is_string() && t->as_string() == "content"))
+        return {};
+    const json::Value& c = (*pr)["content"];
+    if (c.is_string()) return std::string(c.as_string());
+    std::string s;
+    if (c.is_array())
+        for (const json::Value& part : c.items())
+            if (part.is_object() && part["text"].is_string() &&
+                (!part.find("type") || (part["type"].is_string() && part["type"].as_string() == "text")))
+                s += part["text"].as_string();
+    return s;
 }
 
 // The fields every generating route shares, checked in Basalt's spirit: a bad value is a 400 before anything runs.
@@ -212,6 +301,9 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
         if (!cp->is_bool()) return fail(f, "cache_prompt: expected a boolean, not " + show(*cp), "cache_prompt");
         p.cache_prompt = cp->as_bool();
     }
+    // OpenAI defines it for chat completions only (not for Messages or Responses, whose bodies reach here rewritten);
+    // /v1/completions takes it as well
+    if (api == Api::chat || api == Api::completions) p.prediction = read_prediction(r);
     return true;
 }
 
@@ -317,6 +409,7 @@ struct PassBase {
     int32_t top_logprobs = -1;
     std::string cache_salt;                    // Params::cache_salt, for every pass
     bool cache_prompt = true;                  // Params::cache_prompt, for every pass
+    std::vector<int32_t> prediction;           // Params::prediction tokenized, for every pass (empty: none)
     std::vector<MediaRows> media;              // the tower's rows of the images and video groups; their owners keep
                                                // the rows alive while the request runs (every pass reads them)
 };
@@ -343,6 +436,17 @@ public:
 
     void start_parser(bool thinking, std::span<const chat::ToolSpec> tools, std::span<const int32_t> opening) {
         parser_.reset(thinking, tools);
+        // The call guard (docs/LEVERS.md lever 46, src/server README "Call guard"): a <tool_call> the model writes in
+        // the answer must go on with "\n<function=NAME>"; when the model's next id is not "\n", the server writes
+        // "\n<function" itself (one more pass, like a forced call) instead of a call the parser cannot read. Not the
+        // "=": the model writes it fused with the name ("=read"), and a lone "=" pushes it to other names.
+        // NIBBLER_CALL_GUARD=0 switches it off.
+        const char* g = std::getenv("NIBBLER_CALL_GUARD");
+        call_guard_ = !tools.empty() && !(g && g[0] == '0');
+        if (call_guard_) {
+            s_.tok.encode("\n<function", call_rest_);
+            call_guard_ = !call_rest_.empty() && call_rest_[0] == kNewline;
+        }
         std::vector<chat::Event> events;
         for (int32_t id : opening) {   // the forced opening is part of the prompt, but the parser must read it
             parser_.push(id, events);
@@ -362,6 +466,7 @@ public:
         spec.media = base_.media;
         spec.cache_salt = base_.cache_salt;
         spec.cache_prompt = base_.cache_prompt;
+        spec.prediction = base_.prediction;
         if (engine_ctl_ && think_.thinking) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -423,6 +528,7 @@ public:
             spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
             spec.cache_salt = base_.cache_salt;
             spec.cache_prompt = base_.cache_prompt;
+            spec.prediction = base_.prediction;
             if (think_live_ && !think_.after.empty()) spec.stop_ids = stop_think_;
             ++passes_;
             job = std::make_unique<Job>();
@@ -492,10 +598,21 @@ private:
                     const int32_t id = b.ids[i];
                     if (!chat_) {
                         ++generated_;
+                        // /v1/completions with logprobs (the chat form: tools/toolgate.py reads a call's second token)
+                        if (p_.logprobs && !stops_.hit() && i < b.info.size() && id != kImEnd && id != kEndOfText)
+                            pending_.push_back({id, b.info[i]});
                         if (!stops_.hit()) raw_token(id);
                         continue;
                     }
                     const bool in_think = parser_.in_thinking();
+                    if (call_open_) {   // the id after a <tool_call> of the answer (call guard)
+                        call_open_ = false;
+                        if (id != kNewline && !stops_.hit()) {
+                            inject_ = call_rest_;
+                            cut_ = true;
+                            break;
+                        }
+                    }
                     if (!engine_ctl_ && think_live_ && in_think && (id == kImEnd || id == kEndOfText)) {
                         // The turn ended inside the thinking: close it and let the model answer (not counted).
                         decide(think_.close);
@@ -509,6 +626,7 @@ private:
                     if (in_think) ++reasoning_tokens_;
                     ended_ = parser_.push(id, events);
                     for (const chat::Event& e : events) on_event(e);
+                    call_open_ = call_guard_ && id == kToolCall && !in_think && !ended_;
                     if (forced_done_) {
                         cut_ = true;   // no second call after a forced one (Basalt's rule)
                         break;
@@ -517,6 +635,7 @@ private:
                 }
             }
             if (b.done) {
+                log_divergence(s_.tok, writer_ ? writer_->id() : std::string_view(id_), sid, passes_, b.finish);
                 accumulate(b.finish);
                 if (!inject_.empty() && !gone_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
                     write_own();
@@ -606,6 +725,7 @@ private:
         total_.predicted_n += f.predicted_n;
         total_.draft_n += f.draft_n;
         total_.draft_accepted += f.draft_accepted;
+        total_.prediction_accepted += f.prediction_accepted;
         total_.clocks = total_.clocks && f.clocks;
     }
 
@@ -765,7 +885,9 @@ private:
         } else {
             out_ += "{\"index\": 0, \"text\": \"";
             append_escaped(out_, text);
-            out_ += "\", \"finish_reason\": null}";
+            out_ += "\", \"finish_reason\": null";
+            out_ += lp;
+            out_ += '}';
         }
         chunk_end();
     }
@@ -869,6 +991,12 @@ private:
         const auto pt = static_cast<int64_t>(prompt_tokens_);
         j.obj().kv_int("prompt_tokens", pt).kv_int("completion_tokens", completion).kv_int("total_tokens", pt + completion);
         if (chat_) j.key("prompt_tokens_details").obj().kv_int("cached_tokens", f.cached_tokens).end_obj();
+        if (!base_.prediction.empty()) {   // OpenAI's counts for predicted outputs: drafts copied from it and kept
+            const auto n = static_cast<int64_t>(base_.prediction.size());
+            const int64_t kept = std::clamp<int64_t>(f.prediction_accepted, 0, n);
+            j.key("completion_tokens_details").obj().kv_int("accepted_prediction_tokens", kept);
+            j.kv_int("rejected_prediction_tokens", n - kept).end_obj();
+        }
         j.end_obj();
         return s;
     }
@@ -919,7 +1047,7 @@ private:
         }
         // Entries that never met text of their own (</tool_call>, a held "\n") go with the last kind of text.
         std::string tail_lp;
-        if (p_.logprobs && api_ == Api::chat) {
+        if (p_.logprobs && (api_ == Api::chat || api_ == Api::completions)) {
             if (!pending_.empty()) {
                 tail_lp = take_logprobs(last_cat_, last_call_);
             }
@@ -1018,6 +1146,7 @@ private:
                 }
             } else {
                 j.kv("text", content_).kv("finish_reason", reason).kv_null("stop_reason");
+                if (p_.logprobs) j.key("logprobs").obj().key("content").raw(lp_content_.empty() ? "[]" : lp_content_).end_obj();
             }
             j.end_obj().end_arr().key("usage").raw(usage);
             if (chat_ && !timings.empty()) j.key("timings").raw(timings);
@@ -1095,6 +1224,8 @@ private:
     std::vector<int32_t> kept_, inject_;
     const std::vector<int32_t> stop_think_ = {kThinkEnd};
     bool think_live_ = false, cut_ = false, forced_done_ = false;
+    bool call_guard_ = false, call_open_ = false;   // the call guard (start_parser)
+    std::vector<int32_t> call_rest_;                // "\n<function" as ids
     int64_t thought_ = 0, run_n_ = 0;
     int32_t run_id_ = -1;
 };
@@ -1280,7 +1411,8 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         ids = prompt.ids;
         segments = prompt.segments;
         thinking = prompt.thinking();
-        // tool_choice required or named: the server writes the call's opening. With thinking off it ends the prompt;
+        // tool_choice required or named: the server writes the call's opening (required: up to "<function", the model
+        // writes "=name>"; named: through "=name>\n"). With thinking off it ends the prompt;
         // with thinking on it follows the model's </think> (ThinkControl::after, or a second pass).
         forced = prompt.tool_choice == chat::ToolChoice::required || prompt.tool_choice == chat::ToolChoice::named;
         if (forced) {
@@ -1391,10 +1523,11 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.ids = std::move(ids);
     base.segments.assign(segments.begin(), segments.end());
     base.sampling = p.sampling;
-    base.top_logprobs = api == Api::chat && p.logprobs ? p.top_logprobs : -1;
+    base.top_logprobs = (api == Api::chat || api == Api::completions) && p.logprobs ? p.top_logprobs : -1;
     base.media = std::move(media_rows);
     base.cache_salt = std::move(p.cache_salt);
     base.cache_prompt = p.cache_prompt;
+    if (!p.prediction.empty()) tok.encode(p.prediction, base.prediction);   // plain text: special-token names stay text
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);

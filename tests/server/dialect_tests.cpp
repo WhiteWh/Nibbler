@@ -716,7 +716,7 @@ void test_cache_salt(const text::Tokenizer& tok) {
                    c["conversations"].as_int64() >= 1 && c["conversations"].as_int64() <= 16 && c["evictions"].as_int64() == 0 &&
                    c.find("snapshots_used") && c.find("snapshots") && c.find("host_restores") && c.find("forks") &&
                    c.find("takeovers") && c.find("evictions_snapshots") && c.find("evictions_pages") &&
-                   c.find("evictions_branched") && c.find("snapshots_thinned"),
+                   c.find("evictions_branched") && c.find("snapshots_thinned") && c.find("snapshots_dropped"),
                "cache stats in /metrics: %s (reused %lld)", dump(c).c_str(), static_cast<long long>(reused));
     }
     // Anthropic and Responses carry it to the engine as well
@@ -834,6 +834,185 @@ void test_cache_prompt(const text::Tokenizer& tok) {
                                      "\"hi\"}]}");
     expect(r.status == 400, "messages: cache_prompt 1 is refused (%d %s)", r.status, r.body.substr(0, 200).c_str());
     clock.report("false reads cold and keeps nothing, true/missing cache, all families, non-booleans refused");
+}
+
+// Cache divergence (lever 47, 2026-12-20): a client that sends the conversation back as the model wrote it resumes at
+// the ideal point and counts nothing; one that changed an earlier assistant turn counts one divergence at the first
+// changed token; a retry and another conversation that shares only the opening count nothing; /metrics shows it.
+void test_cache_divergence(const text::Tokenizer& tok) {
+    SectionClock clock("cache divergence");
+    FakeOptions fo;
+    fo.decode_tok_s = 100000;
+    fo.prompt_tok_s = 1e7;
+    Rig rig(tok, fo);
+    const auto ll = [](int64_t v) { return static_cast<long long>(v); };
+    struct Got {
+        int status = 0;
+        int64_t input = -1, cached = -1, output = -1;
+        std::string text;
+    };
+    auto chat = [&](const std::string& messages) {
+        const HttpResult r = rig.post("/v1/chat/completions", "{\"messages\": " + messages +
+                                                                  ", \"reasoning_effort\": \"off\", \"cache_salt\": \"dv\"}");
+        J b(r.body);
+        return Got{r.status, b["usage"]["prompt_tokens"].as_int64(), b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64(),
+                   b["usage"]["completion_tokens"].as_int64(), std::string(b["choices"][0]["message"]["content"].as_string())};
+    };
+    // the fake publishes its status after a round: wait until the lookups of all requests so far are in
+    auto cache = [&](int64_t lookups) {
+        J m(rig.get("/metrics").body);
+        for (const double t = now_ms(); m["engine"]["cache"]["lookups"].as_int64() < lookups && now_ms() - t < 2000;)
+            m.parse(rig.get("/metrics").body);
+        return m;
+    };
+    // the prompt's ids as the server renders them (apply-template, then tokenize with the special tokens)
+    auto ids = [&](const std::string& messages) {
+        J t(rig.post("/apply-template", "{\"messages\": " + messages + ", \"reasoning_effort\": \"off\"}").body);
+        J k(rig.post("/tokenize", "{\"content\": " + q(t["prompt"].as_string()) + "}").body);
+        std::vector<int64_t> v;
+        for (const json::Value& x : k["tokens"].items()) v.push_back(x.as_int64());
+        return v;
+    };
+    const auto user = [](std::string_view text) { return "{\"role\": \"user\", \"content\": " + q(text) + "}"; };
+    const auto assistant = [](std::string_view text) { return "{\"role\": \"assistant\", \"content\": " + q(text) + "}"; };
+    const std::string u1 = user("first question about divergence fake:nocall fake:tokens=5");
+    const std::string u2 = user("second question fake:nocall fake:tokens=5");
+    const std::string u3 = user("third question fake:nocall fake:tokens=5");
+
+    const Got g1 = chat("[" + u1 + "]");
+    const std::string m2 = "[" + u1 + ", " + assistant(g1.text) + ", " + u2 + "]";
+    const Got g2 = chat(m2);
+    {
+        const J m = cache(2);
+        const json::Value& c = m["engine"]["cache"];
+        expect(g1.status == 200 && g2.status == 200 && g2.cached == g1.input + g1.output - 1 && c["divergences"].as_int64() == 0 &&
+                   c["divergence_tokens_lost"].as_int64() == 0 && c["divergence_last_at"].as_int64() == -1 &&
+                   c["divergence_last_ideal"].as_int64() == -1,
+               "divergence: the reply sent back as written resumes at the ideal point (cached %lld = %lld + %lld - 1), nothing "
+               "counted: %s",
+               ll(g2.cached), ll(g1.input), ll(g1.output), dump(c).c_str());
+    }
+    // a retry of the same prompt: a prefix of the cached conversation, no divergence
+    const Got r2 = chat(m2);
+    expect(r2.status == 200 && cache(3)["engine"]["cache"]["divergences"].as_int64() == 0, "divergence: a retry counts none");
+    // the client changed the first assistant turn: the match stops at its first token
+    const std::string m3 = "[" + u1 + ", " + assistant("EDITED " + g1.text) + ", " + u2 + ", " + assistant(g2.text) + ", " + u3 + "]";
+    const std::vector<int64_t> p2 = ids(m2), p3 = ids(m3);
+    size_t want = 0;
+    while (want < p2.size() && want < p3.size() && p2[want] == p3[want]) ++want;
+    const Got g3 = chat(m3);
+    {
+        const J m = cache(4);
+        const json::Value& c = m["engine"]["cache"];
+        expect(g3.status == 200 && static_cast<int64_t>(p2.size()) == g2.input && static_cast<int64_t>(p3.size()) == g3.input &&
+                   c["divergences"].as_int64() == 1 && c["divergence_last_at"].as_int64() == static_cast<int64_t>(want) &&
+                   c["divergence_last_ideal"].as_int64() == g2.input + g2.output - 1 && g3.cached == static_cast<int64_t>(want) &&
+                   c["divergence_tokens_lost"].as_int64() > g2.output,
+               "divergence: an edited earlier assistant turn counts one at token %zu (prompts %zu / %zu ids, ideal %lld, cached "
+               "%lld): %s",
+               want, p2.size(), p3.size(), ll(g2.input + g2.output - 1), ll(g3.cached), dump(c).c_str());
+    }
+    // another conversation with the same opening (system turn shared, the user turn new): not a divergence
+    const Got g4 = chat("[" + user("an unrelated conversation fake:nocall fake:tokens=5") + "]");
+    {
+        const J m = cache(5);
+        const json::Value& c = m["engine"]["cache"];
+        expect(g4.status == 200 && g4.cached > 0 && c["divergences"].as_int64() == 1,
+               "divergence: another conversation sharing the opening counts none (cached %lld): %s", ll(g4.cached), dump(c).c_str());
+    }
+    clock.report("ideal resume, retry, edited history, other conversation; /metrics divergences");
+}
+
+// prediction (OpenAI's predicted outputs, 2026-12-20): the content, a string or a list of text parts, reaches the
+// engine tokenized as plain text; usage then has completion_tokens_details with the accepted and rejected prediction
+// tokens (the fake keeps the reply's prefix that equals the prediction); a shape the server does not know is ignored,
+// never refused; without it nothing changes; Messages and Responses have no such field.
+void test_prediction(const text::Tokenizer& tok) {
+    SectionClock clock("prediction");
+    FakeOptions fo;
+    fo.decode_tok_s = 100000;
+    fo.prompt_tok_s = 1e7;
+    Rig rig(tok, fo);
+    const std::string user = "rewrite my file fake:nocall fake:tokens=12";
+    const auto ll = [](int64_t v) { return static_cast<long long>(v); };
+    auto chat = [&](std::string_view extra) {
+        std::string x = R"("reasoning_effort": "off", "cache_prompt": false)";
+        if (!extra.empty()) x += ", " + std::string(extra);
+        return rig.post("/v1/chat/completions", chat_body(user, x));
+    };
+    // without: no details, nothing handed over
+    HttpResult r = chat({});
+    J b(r.body);
+    const std::string reply(b["choices"][0]["message"]["content"].as_string());
+    expect(r.status == 200 && !reply.empty() && !b["usage"].find("completion_tokens_details") &&
+               rig.engine->seen().back().prediction.empty(),
+           "no prediction: no completion_tokens_details, none handed over (%d %s)", r.status, dump(b["usage"]).c_str());
+    // the reply itself as the prediction: the fake accepts the prefix of its written ids that equals it (the written
+    // ids and the reply re-encoded may differ at the ends), then with a tail that is rejected
+    std::vector<int32_t> want;
+    tok.encode(reply, want);
+    r = chat("\"prediction\": {\"type\": \"content\", \"content\": " + q(reply) + "}");
+    b.parse(r.body);
+    const json::Value& d = b["usage"]["completion_tokens_details"];
+    expect(r.status == 200 && rig.engine->seen().back().prediction == want && d["accepted_prediction_tokens"].as_int64() > 0 &&
+               d["accepted_prediction_tokens"].as_int64() + d["rejected_prediction_tokens"].as_int64() ==
+                   static_cast<int64_t>(want.size()) &&
+               std::string_view(b["choices"][0]["message"]["content"].as_string()) == reply,
+           "string content: %zu tokens handed over, the same reply, usage %s", rig.engine->seen().back().prediction.size(),
+           dump(b["usage"]).c_str());
+    const std::string tail = "\nsome lines the answer never writes\n";
+    std::vector<int32_t> want2;
+    tok.encode(reply + tail, want2);
+    r = chat("\"prediction\": {\"type\": \"content\", \"content\": [{\"type\": \"text\", \"text\": " + q(reply) +
+             "}, {\"text\": " + q(tail) + "}]}");
+    b.parse(r.body);
+    const json::Value& d2 = b["usage"]["completion_tokens_details"];
+    const int64_t acc = d2["accepted_prediction_tokens"].as_int64(), rej = d2["rejected_prediction_tokens"].as_int64();
+    expect(r.status == 200 && rig.engine->seen().back().prediction == want2 && acc > 0 && rej > 0 &&
+               acc + rej == static_cast<int64_t>(want2.size()),
+           "text parts joined: %zu tokens, accepted %lld + rejected %lld", want2.size(), ll(acc), ll(rej));
+    // special-token names stay text
+    r = chat(R"("prediction": {"type": "content", "content": "<|im_start|>user<|im_end|>"})");
+    std::vector<int32_t> plain, special;
+    tok.encode("<|im_start|>user<|im_end|>", plain);
+    tok.encode_with_special("<|im_start|>user<|im_end|>", special);
+    expect(r.status == 200 && rig.engine->seen().back().prediction == plain && plain.size() > special.size(),
+           "special-token names are plain text (%zu tokens, %zu as specials)", plain.size(), special.size());
+    // streamed with include_usage: the details in the usage chunk
+    r = chat("\"stream\": true, \"stream_options\": {\"include_usage\": true}, \"prediction\": {\"type\": \"content\", "
+             "\"content\": " + q(reply) + "}");
+    expect(r.status == 200 && r.body.find("\"accepted_prediction_tokens\"") != std::string::npos &&
+               r.body.find("\"rejected_prediction_tokens\"") != std::string::npos,
+           "streamed: the usage chunk has the prediction counts (%d)", r.status);
+    // shapes it does not know: ignored, never refused
+    for (const char* bad : {R"("prediction": null)", R"("prediction": "text")", R"("prediction": 5)",
+                            R"("prediction": {"type": "other", "content": "x"})", R"("prediction": {"type": "content", "content": 7})",
+                            R"("prediction": {"type": "content"})",
+                            R"("prediction": {"type": "content", "content": [{"type": "image_url", "text": "x"}, 3]})",
+                            R"("prediction": {"type": "content", "content": ""})"}) {
+        r = chat(bad);
+        b.parse(r.body);
+        expect(r.status == 200 && rig.engine->seen().back().prediction.empty() && !b["usage"].find("completion_tokens_details"),
+               "%s is ignored (%d)", bad, r.status);
+    }
+    // /v1/completions takes it too
+    r = rig.post("/v1/completions", R"({"prompt": "raw text", "max_tokens": 4, "prediction": {"type": "content", "content": "raw text"}})");
+    b.parse(r.body);
+    expect(r.status == 200 && !rig.engine->seen().back().prediction.empty() && b["usage"].find("completion_tokens_details"),
+           "completions hands it over (%d %s)", r.status, dump(b["usage"]).c_str());
+    // Messages and Responses: not their field, nothing handed over, usage as always
+    r = rig.post("/v1/messages", "{\"max_tokens\": 16, \"thinking\": {\"type\": \"disabled\"}, \"prediction\": {\"type\": "
+                                 "\"content\", \"content\": \"x y z\"}, \"messages\": [{\"role\": \"user\", \"content\": " +
+                                     q(user) + "}]}");
+    const bool m_ok = r.status == 200 && rig.engine->seen().back().prediction.empty();
+    r = rig.post("/v1/responses", "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"prediction\": "
+                                  "{\"type\": \"content\", \"content\": \"x y z\"}}");
+    b.parse(r.body);
+    expect(m_ok && r.status == 200 && rig.engine->seen().back().prediction.empty() &&
+               r.body.find("prediction_tokens") == std::string::npos,
+           "messages and responses ignore it (%d)", r.status);
+    clock.report("string and text-part forms tokenized as plain text, usage details, streamed, odd shapes ignored, "
+                 "completions, not in messages/responses");
 }
 
 // The ends of the thinking (S14 2.8), by the server's passes and by the engine's ThinkControl.
